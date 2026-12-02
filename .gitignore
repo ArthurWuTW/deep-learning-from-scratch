@@ -1,0 +1,16 @@
+# Build
+build/
+cmake-build-*/
+
+# Compiler artifacts
+*.o
+*.obj
+*.a
+*.so
+*.exe
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.swp
