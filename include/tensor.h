@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <stdexcept>
 #include <vector>
 
 #include "cuda_utils.h"
@@ -55,6 +56,14 @@ public:
 
     void copyFromHost(const float* host_data) {
         CUDA_CHECK(cudaMemcpy(m_data, host_data, byteCount(), cudaMemcpyHostToDevice));
+    }
+
+    // Device-to-device copy. Requires the same shape.
+    void copyFrom(const Tensor& other) {
+        if (m_rows != other.m_rows || m_cols != other.m_cols) {
+            throw std::invalid_argument("Tensor::copyFrom: shape mismatch");
+        }
+        CUDA_CHECK(cudaMemcpy(m_data, other.m_data, byteCount(), cudaMemcpyDeviceToDevice));
     }
 
     std::vector<float> copyToHost() const {

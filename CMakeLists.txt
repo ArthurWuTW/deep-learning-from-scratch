@@ -18,3 +18,7 @@ set(CMAKE_CUDA_FLAGS_RELEASE "-O2")
 add_executable(test_gemm src/test_gemm.cpp cuda/gemm.cu)
 target_include_directories(test_gemm PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_compile_definitions(test_gemm PRIVATE GEMM_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/gemm")
+
+add_executable(test_linear_layer src/test_linear_layer.cpp cuda/linear_layer.cu cuda/gemm.cu cuda/transpose.cu)
+target_include_directories(test_linear_layer PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(test_linear_layer PRIVATE LINEAR_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/linear_layer")
