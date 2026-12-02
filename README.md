@@ -37,13 +37,6 @@ python3 scripts/generate_reference.py
 ./scripts/build.sh --run    # also run test_gemm
 ```
 
-Or manually:
-
-```bash
-cmake -S . -B build
-cmake --build build
-```
-
 ## Run
 
 ```bash
