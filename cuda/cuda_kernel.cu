@@ -1,6 +1,8 @@
 #include <cstdio>
 #include <vector>
 
+#include "cuda/cuda_kernel.h"
+
 __global__ void add_kernel(const float* a, const float* b, float* c, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {

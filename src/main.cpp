@@ -1,6 +1,6 @@
 #include <iostream>
 
-bool run_cuda_kernel_test();
+#include "cuda/cuda_kernel.h"
 
 int main() {
     std::cout << "Hello, World!" << std::endl;

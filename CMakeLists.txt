@@ -13,7 +13,7 @@ endif()
 set(CMAKE_CUDA_ARCHITECTURES 121)
 
 add_executable(main src/main.cpp cuda/cuda_kernel.cu)
-target_include_directories(main PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_include_directories(main PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 
 enable_testing()
 add_subdirectory(tests)
