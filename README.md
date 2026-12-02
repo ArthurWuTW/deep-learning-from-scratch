@@ -10,7 +10,7 @@ A C++ project for implementing deep learning from scratch.
 ├── include/        # Public headers (Tensor, GEMM, CUDA utils)
 ├── src/            # Main source code
 ├── cuda/           # CUDA kernels
-├── scripts/        # Reference data generation
+├── scripts/        # Build script + reference data generation
 ├── tests/
 │   └── data/       # PyTorch FP32 .bin golden references (generated)
 ├── docs/           # Documentation
@@ -31,6 +31,13 @@ python3 scripts/generate_reference.py
 ```
 
 ## Build
+
+```bash
+./scripts/build.sh          # configure + build
+./scripts/build.sh --run    # also run test_gemm
+```
+
+Or manually:
 
 ```bash
 cmake -S . -B build

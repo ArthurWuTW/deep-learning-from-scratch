@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(dirname "$SCRIPT_DIR")"
+BUILD_DIR="$ROOT_DIR/build"
+
+# Ensure nvcc is available
+if ! command -v nvcc >/dev/null 2>&1; then
+    for candidate in /usr/local/cuda/bin /usr/local/cuda-*/bin; do
+        if [ -x "$candidate/nvcc" ]; then
+            export PATH="$candidate:$PATH"
+            break
+        fi
+    done
+fi
+command -v nvcc >/dev/null 2>&1 || { echo "error: nvcc not found. Install the CUDA toolkit." >&2; exit 1; }
+
+cmake -S "$ROOT_DIR" -B "$BUILD_DIR"
+cmake --build "$BUILD_DIR" -j"$(nproc)"
+
+if [ "${1:-}" = "--run" ]; then
+    "$BUILD_DIR/test_gemm"
+fi
