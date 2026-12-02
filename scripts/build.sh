@@ -16,6 +16,9 @@ if ! command -v nvcc >/dev/null 2>&1; then
 fi
 command -v nvcc >/dev/null 2>&1 || { echo "error: nvcc not found. Install the CUDA toolkit." >&2; exit 1; }
 
+# Generate PyTorch FP32 golden references
+python3 "$SCRIPT_DIR/generate_reference.py"
+
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR"
 cmake --build "$BUILD_DIR" -j"$(nproc)"
 
