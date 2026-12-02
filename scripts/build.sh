@@ -19,6 +19,9 @@ command -v nvcc >/dev/null 2>&1 || { echo "error: nvcc not found. Install the CU
 # Generate PyTorch FP32 golden references
 python3 "$SCRIPT_DIR/generate_reference.py"
 python3 "$SCRIPT_DIR/generate_linear_reference.py"
+python3 "$SCRIPT_DIR/generate_relu_reference.py"
+python3 "$SCRIPT_DIR/generate_softmax_cross_entropy_reference.py"
+python3 "$SCRIPT_DIR/generate_sgd_reference.py"
 
 cmake -S "$ROOT_DIR" -B "$BUILD_DIR"
 cmake --build "$BUILD_DIR" -j"$(nproc)"
@@ -26,4 +29,7 @@ cmake --build "$BUILD_DIR" -j"$(nproc)"
 if [ "${1:-}" = "--run" ]; then
     "$BUILD_DIR/test_gemm"
     "$BUILD_DIR/test_linear_layer"
+    "$BUILD_DIR/test_relu"
+    "$BUILD_DIR/test_softmax_cross_entropy"
+    "$BUILD_DIR/test_sgd"
 fi

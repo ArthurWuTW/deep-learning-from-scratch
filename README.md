@@ -50,6 +50,41 @@ $W \in \mathbb{R}^{D_{in} \times D_{out}}$, $b \in \mathbb{R}^{1 \times D_{out}}
   - $db_j = \sum_{i=1}^{B} dY_{ij}$ — reduction along the batch axis (axis 0);
     one thread per output column accumulates over all $B$ rows.
 
+### ReLU (`cuda/relu.cu`)
+
+Element-wise activation $A = \max(0, Z)$, one thread per element.
+
+- **Forward**: $A_{ij} = \max(0, Z_{ij})$; the input $Z$ is cached.
+- **Backward**: $dZ_{ij} = (Z_{ij} > 0) \,? \, dA_{ij} : 0$ — the mask is
+  derived directly from the cached input, so no separate mask buffer is stored.
+
+### SoftmaxCrossEntropy (`cuda/softmax_cross_entropy.cu`)
+
+Fused softmax + cross-entropy loss. $Z \in \mathbb{R}^{B \times C}$ (logits),
+$y_i \in \{0, \dots, C-1\}$ (labels, stored as FP32), one block per sample.
+
+- **Forward** (single kernel, softmax and cross-entropy fused):
+  1. $m_i = \max_j Z_{i,j}$ — shifts the exponentials so `exp()` cannot overflow.
+  2. $P_{i,j} = \dfrac{e^{Z_{i,j} - m_i}}{\sum_k e^{Z_{i,k} - m_i}}$ — written out
+     and cached for backward.
+  3. Row loss $-\log P_{i,y_i} = m_i - Z_{i,y_i} + \log \sum_k e^{Z_{i,k} - m_i}$,
+     accumulated with `atomicAdd` and scaled by $1/B$:
+     $\text{loss} = \dfrac{1}{B} \sum_i -\log P_{i,y_i}$.
+- **Backward**: the gradient simplifies to the numerically stable form
+  $$dZ_{i,j} = \frac{1}{B}\big(P_{i,j} - \mathbb{I}_{j = y_i}\big)$$
+  one thread per element.
+
+### SGD (`cuda/sgd.cu`)
+
+Stochastic gradient descent, one thread per element.
+
+- **Plain**: $W_{\text{idx}} \mathrel{-}= \text{lr} \cdot dW_{\text{idx}}$.
+- **Momentum** (optional, `SGD(lr, momentum)`): a per-parameter velocity buffer
+  is allocated lazily and kept between `update()` calls:
+  $v_{\text{idx}} = \mu\, v_{\text{idx}} + dW_{\text{idx}}$, then
+  $W_{\text{idx}} \mathrel{-}= \text{lr} \cdot v_{\text{idx}}$
+  (matches `torch.optim.SGD` with momentum, no Nesterov).
+
 ## Requirements
 
 - CMake >= 3.16
@@ -60,15 +95,19 @@ $W \in \mathbb{R}^{D_{in} \times D_{out}}$, $b \in \mathbb{R}^{1 \times D_{out}}
 ## Generate Reference Data
 
 ```bash
-python3 scripts/generate_reference.py          # GEMM references
-python3 scripts/generate_linear_reference.py   # LinearLayer references
+python3 scripts/generate_reference.py                        # GEMM references
+python3 scripts/generate_linear_reference.py                # LinearLayer references
+python3 scripts/generate_relu_reference.py                  # ReLU references
+python3 scripts/generate_softmax_cross_entropy_reference.py # SoftmaxCrossEntropy references
+python3 scripts/generate_sgd_reference.py                   # SGD references
 ```
 
 ## Build
 
 ```bash
 ./scripts/build.sh          # configure + build
-./scripts/build.sh --run    # also run test_gemm and test_linear_layer
+./scripts/build.sh --run    # also run all tests (test_gemm, test_linear_layer,
+                            # test_relu, test_softmax_cross_entropy, test_sgd)
 ```
 
 ## Run
@@ -76,6 +115,9 @@ python3 scripts/generate_linear_reference.py   # LinearLayer references
 ```bash
 ./build/test_gemm
 ./build/test_linear_layer
+./build/test_relu
+./build/test_softmax_cross_entropy
+./build/test_sgd
 ```
 
 - `test_gemm` verifies the tiled GEMM kernel against PyTorch FP32 references
@@ -84,3 +126,11 @@ python3 scripts/generate_linear_reference.py   # LinearLayer references
   fused into the GEMM epilogue, backward dX/dW/db) against PyTorch FP32
   references at MNIST scale (B=64, D_in=784, D_out=256) and odd dimensions
   (`max_abs_error < 1e-5`).
+- `test_relu` verifies `ReLU` (forward, backward from the cached `Z > 0`
+  mask) against PyTorch FP32 references (`max_abs_error < 1e-5`).
+- `test_softmax_cross_entropy` verifies the fused softmax + cross-entropy
+  kernel (P, mean loss, and the stable `dZ = (1/B)(P - onehot)` gradient,
+  with logits scaled so `exp()` would overflow without the max shift)
+  against PyTorch FP32 references (`max_abs_error < 1e-5`).
+- `test_sgd` verifies `SGD` (plain and momentum, 3 steps, state persisted
+  across steps) against PyTorch FP32 references (`max_abs_error < 1e-5`).

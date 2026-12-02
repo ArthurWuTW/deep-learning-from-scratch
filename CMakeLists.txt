@@ -22,3 +22,15 @@ target_compile_definitions(test_gemm PRIVATE GEMM_DATA_DIR="${CMAKE_SOURCE_DIR}/
 add_executable(test_linear_layer src/test_linear_layer.cpp cuda/linear_layer.cu cuda/gemm.cu cuda/transpose.cu)
 target_include_directories(test_linear_layer PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_compile_definitions(test_linear_layer PRIVATE LINEAR_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/linear_layer")
+
+add_executable(test_relu src/test_relu.cpp cuda/relu.cu)
+target_include_directories(test_relu PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(test_relu PRIVATE RELU_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/relu")
+
+add_executable(test_softmax_cross_entropy src/test_softmax_cross_entropy.cpp cuda/softmax_cross_entropy.cu)
+target_include_directories(test_softmax_cross_entropy PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(test_softmax_cross_entropy PRIVATE SOFTMAX_CE_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/softmax_cross_entropy")
+
+add_executable(test_sgd src/test_sgd.cpp cuda/sgd.cu)
+target_include_directories(test_sgd PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(test_sgd PRIVATE SGD_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/sgd")
