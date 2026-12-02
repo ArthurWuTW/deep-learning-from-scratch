@@ -14,3 +14,6 @@ cmake-build-*/
 .vscode/
 .idea/
 *.swp
+
+# Generated reference data (regenerate with scripts/generate_reference.py)
+tests/data/
