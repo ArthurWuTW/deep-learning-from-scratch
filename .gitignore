@@ -17,3 +17,6 @@ cmake-build-*/
 
 # Generated reference data (regenerate with scripts/generate_reference.py)
 tests/data/
+
+# MNIST raw data (download into data/mnist/)
+data/

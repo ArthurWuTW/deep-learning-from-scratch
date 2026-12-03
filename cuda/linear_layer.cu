@@ -151,6 +151,15 @@ Tensor LinearLayer::backward(const Tensor& dy) {
     return dx;
 }
 
+void LinearLayer::zeroGrad() {
+    if (m_dw.rows() > 0) {
+        CUDA_CHECK(cudaMemset(m_dw.data(), 0, sizeof(float) * m_dw.rows() * m_dw.cols()));
+    }
+    if (m_db.rows() > 0) {
+        CUDA_CHECK(cudaMemset(m_db.data(), 0, sizeof(float) * m_db.rows() * m_db.cols()));
+    }
+}
+
 void LinearLayer::setWeight(const Tensor& w) {
     if (w.rows() != m_w.rows() || w.cols() != m_w.cols()) {
         throw std::invalid_argument("LinearLayer::setWeight: shape mismatch");

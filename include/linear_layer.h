@@ -20,9 +20,14 @@ public:
     //   db = sum(dY, axis=0)   (1 x out_features)     -> biasGrad()
     Tensor backward(const Tensor& dy);
 
+    // Zeros the cached weight/bias gradients (call after the optimizer step).
+    void zeroGrad();
+
     void setWeight(const Tensor& w);
     void setBias(const Tensor& b);
 
+    Tensor& weight() { return m_w; }
+    Tensor& bias() { return m_b; }
     const Tensor& weight() const { return m_w; }
     const Tensor& bias() const { return m_b; }
     const Tensor& weightGrad() const { return m_dw; }

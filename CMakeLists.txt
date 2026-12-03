@@ -34,3 +34,9 @@ target_compile_definitions(test_softmax_cross_entropy PRIVATE SOFTMAX_CE_DATA_DI
 add_executable(test_sgd src/test_sgd.cpp cuda/sgd.cu)
 target_include_directories(test_sgd PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 target_compile_definitions(test_sgd PRIVATE SGD_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/sgd")
+
+add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp
+    cuda/linear_layer.cu cuda/gemm.cu cuda/transpose.cu cuda/relu.cu
+    cuda/softmax_cross_entropy.cu cuda/sgd.cu)
+target_include_directories(train_mnist PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(train_mnist PRIVATE MNIST_DATA_DIR="${CMAKE_SOURCE_DIR}/data/mnist")
