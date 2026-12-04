@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate PyTorch golden .bin files for the Phase 3 full-transformer test.
+"""Generate PyTorch golden .bin files for the full-transformer test.
 
 Builds a 2-layer Pre-LN decoder-only transformer in PyTorch, initializes all
 parameters deterministically, runs one forward + backward + AdamW step on a

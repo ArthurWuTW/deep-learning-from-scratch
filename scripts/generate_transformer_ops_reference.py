@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate PyTorch FP32 golden .bin files for Phase 2 transformer ops.
+"""Generate PyTorch FP32 golden .bin files for the transformer ops.
 
 All files are raw little-endian FP32 under tests/data/phase2/<case>/.
 Each case contains the op inputs plus forward-output and backward-gradient

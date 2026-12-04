@@ -14,7 +14,7 @@
 //   loss   = mean softmax cross-entropy(logits, targets)
 //
 // Attention is multi-head with a causal (lower-triangular) mask. MLP is
-// Linear -> GELU -> Linear. All ops are the raw CUDA kernels from Phases 1-2.
+// Linear -> GELU -> Linear. All ops are the raw CUDA kernels.
 //
 // forward() caches every activation needed by backward(); backward() fills the
 // grad_* tensors. The optimizer step (AdamW) is applied separately.
@@ -52,6 +52,9 @@ public:
     Tensor& lnf_gamma() { return m_lnf_gamma; }
     Tensor& lnf_beta() { return m_lnf_beta; }
     Tensor& Whead() { return m_Whead; }
+    // Logits of the most recent forward() call, shape (batch, seq, vocab). Used by
+    // autoregressive generation to sample the next token.
+    Tensor& logits() { return m_logits; }
     Tensor& ln1_gamma(int l) { return m_ln1_gamma[l]; }
     Tensor& ln1_beta(int l) { return m_ln1_beta[l]; }
     Tensor& Wq(int l) { return m_Wq[l]; }
@@ -108,6 +111,7 @@ private:
         m_ctx, m_ctxm, m_attn_out, m_h1, m_ln2_out, m_ln2_mean, m_ln2_rstd, m_mlp1, m_gelu_out,
         m_mlp_out, m_h2;
     Tensor m_lnf_out, m_lnf_mean, m_lnf_rstd, m_logits, m_ce_probs;
+    Tensor m_loss_buf;  // 1-element buffer holding the forward loss (allocated once).
 
     // Scratch buffers (allocated in forward(), reused across backward()).
     struct Scratch {

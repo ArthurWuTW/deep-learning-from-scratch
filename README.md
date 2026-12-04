@@ -4,14 +4,15 @@ A decoder-only Transformer (GPT-style) built from scratch in **C++17 + CUDA (FP3
 verified against PyTorch on character-level **TinyShakespeare**. No cuBLAS, cuDNN,
 Thrust, or Eigen — all matrix math and neural-network ops are raw CUDA kernels.
 
-## Phases
+## What's inside
 
-| Phase | Scope | Status |
-|-------|-------|--------|
-| 1 | `Tensor` + tiled / batched tiled GEMM | done |
-| 2 | Transformer ops: embedding+pos, LayerNorm, GELU, head split/merge, causal softmax, fused softmax cross-entropy | done |
-| 3 | Full 2-layer Pre-LN Transformer + AdamW single-step | done |
-| 4 | End-to-end TinyShakespeare training + autoregressive generation | upcoming |
+| Component | Description |
+|-----------|-------------|
+| `Tensor` + GEMM | Row-major FP32 device tensor (RAII) and a shared-memory tiled / batched GEMM |
+| Transformer ops | Embedding + positional, LayerNorm, GELU, head split/merge, causal softmax, fused softmax cross-entropy |
+| Transformer | Full 2-layer Pre-LN decoder-only stack with cached forward and full backward |
+| AdamW | Decoupled weight decay, matching `torch.optim.AdamW` |
+| Training & generation | End-to-end TinyShakespeare training loop and autoregressive text sampling |
 
 Every kernel is verified against PyTorch FP32 golden `.bin` files. Ops are checked to
 `max_abs_error < 1e-5`; the full-transformer step is checked on gradients (`< 1e-5`)
@@ -22,20 +23,20 @@ and updated weights (`< 1e-3`, see the note under [Verification](#verification))
 ```
 .
 ├── CMakeLists.txt
-├── include/        # New: *.cuh (Tensor, GEMM, ops, AdamW, Transformer)
+├── include/        # New: *.cuh (Tensor, GEMM, ops, AdamW, Transformer, DataLoader)
 │                   # Legacy: *.h (MNIST pipeline)
-├── src/            # New: *.cu (kernels + ops + Transformer)
+├── src/            # New: *.cu (kernels + ops + Transformer + data loader + training)
 │                   # Legacy: *.cpp (MNIST training + old tests)
 ├── cuda/           # Legacy: MNIST CUDA kernels
 ├── scripts/
 │   ├── prepare_data.py                    # download + tokenize TinyShakespeare
-│   ├── generate_gemm_reference.py         # Phase 1 goldens
-│   ├── generate_transformer_ops_reference.py  # Phase 2 goldens
-│   └── generate_transformer_reference.py  # Phase 3 goldens
+│   ├── generate_gemm_reference.py         # GEMM goldens
+│   ├── generate_transformer_ops_reference.py  # transformer-ops goldens
+│   └── generate_transformer_reference.py  # full-transformer goldens
 ├── tests/
-│   ├── test_gemm.cu                       # Phase 1
-│   ├── test_transformer_ops.cu            # Phase 2
-│   ├── test_transformer.cu                # Phase 3
+│   ├── test_gemm.cu                       # GEMM verification
+│   ├── test_transformer_ops.cu            # transformer-ops verification
+│   ├── test_transformer.cu                # full-transformer verification
 │   └── data/                              # generated PyTorch .bin goldens
 ├── data/            # TinyShakespeare (input.txt, train.bin, val.bin, vocab.txt) + legacy mnist/
 └── models/          # legacy MNIST weights
@@ -131,6 +132,37 @@ loss   = mean softmax cross-entropy(logits, targets)
 `forward()` caches every activation; `backward()` fills all parameter gradients. The
 optimizer step is applied separately with `adamw_step`.
 
+### Data loader (`include/data_loader.cuh`, `src/data_loader.cu`)
+
+Loads the raw `uint8` token streams (`data/train.bin`, `data/val.bin`) into FP32 token
+ID vectors and parses `data/vocab.txt` (one character per line; read as raw
+`(char, '\n')` byte pairs so the newline character — a valid vocabulary entry — is
+preserved). Provides:
+
+```
+sampleRandomBatch(data, batch, seq, rng)   // uniform random start offset, next-token targets
+makeValidationBatches(data, batch, seq)    // deterministic non-overlapping tiles
+```
+
+### End-to-end training & generation (`src/train_shakespeare.cu`)
+
+Trains the 2-layer Pre-LN transformer on character-level TinyShakespeare and then
+samples text from it:
+
+- **Optimizer**: AdamW (`lr = 1e-3`, `betas = (0.9, 0.999)`, `eps = 1e-8`,
+  `weight_decay = 0.1`) with persistent first/second-moment state per parameter.
+- **Batching**: `batch_size = 32`, `seq_len = 64`, random next-token batches from
+  `train.bin`.
+- **Init**: GPT-2 style — weights `~ N(0, 0.02)`, LayerNorm `gamma = 1`, `beta`/biases `0`.
+- **Validation**: mean cross-entropy over deterministic tiles of `val.bin`, evaluated
+  every `eval_interval` steps; training stops once it drops below `1.6`.
+- **Generation**: autoregressive sampling at `temperature = 0.8` from a random seed
+  window, using a sliding `seq_len` context and host-side softmax sampling.
+
+`Transformer::forward` reuses its activation/scratch buffers across calls (they are
+only reallocated when the batch size changes), so a training step does no per-step
+`cudaMalloc`/`cudaFree`.
+
 ## Verification
 
 Each test loads PyTorch-generated FP32 `.bin` goldens, runs the CUDA op(s), and asserts
@@ -168,9 +200,9 @@ character vocabulary (`vocab_size = 65`), and writes `data/train.bin` (90%),
 ## Generate reference data
 
 ```bash
-python3 scripts/generate_gemm_reference.py            # Phase 1 (tests/data/phase1)
-python3 scripts/generate_transformer_ops_reference.py # Phase 2 (tests/data/phase2)
-python3 scripts/generate_transformer_reference.py     # Phase 3 (tests/data/phase3)
+python3 scripts/generate_gemm_reference.py            # GEMM goldens (tests/data/phase1)
+python3 scripts/generate_transformer_ops_reference.py # transformer-ops goldens (tests/data/phase2)
+python3 scripts/generate_transformer_reference.py     # full-transformer goldens (tests/data/phase3)
 ```
 
 ## Build
@@ -189,6 +221,18 @@ cmake --build build -j"$(nproc)"
 ```
 
 Each prints a per-case `max_abs_error` and exits non-zero on any failure.
+
+### Train & generate
+
+```bash
+./build/train_shakespeare [max_steps] [eval_interval]
+```
+
+Trains on TinyShakespeare (`batch_size=32`, `seq_len=64`, `lr=1e-3`, AdamW), printing
+the training-loss EMA and the validation loss every `eval_interval` steps. It stops as
+soon as the validation loss drops below `1.6` (or after `max_steps`, default 40000),
+then prints a few autoregressive Shakespeare-style samples (`temperature=0.8`). On a
+single RTX 4060 Ti it reaches the target in roughly 9k steps (~35 s, ~4 ms/step).
 
 ## Legacy: MNIST pipeline
 

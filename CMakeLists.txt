@@ -41,6 +41,15 @@ target_include_directories(test_transformer PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(test_transformer PRIVATE
     PHASE3_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/phase3/transformer")
 
+# End-to-end TinyShakespeare training + autoregressive generation.
+add_executable(train_shakespeare src/train_shakespeare.cu src/data_loader.cu
+    src/transformer.cu src/adamw.cu src/elementwise.cu
+    src/embedding.cu src/layernorm.cu src/gelu.cu src/head_split.cu
+    src/causal_softmax.cu src/softmax_cross_entropy.cu src/gemm.cu src/tensor.cu)
+target_include_directories(train_shakespeare PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(train_shakespeare PRIVATE
+    DATA_DIR="${CMAKE_SOURCE_DIR}/data")
+
 # MNIST end-to-end training pipeline (Linear -> ReLU -> Linear ->
 # SoftmaxCrossEntropy, trained with SGD).
 add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp

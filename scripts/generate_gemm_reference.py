@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate PyTorch FP32 golden .bin files for Phase 1 GEMM verification.
+"""Generate PyTorch FP32 golden .bin files for GEMM verification.
 
 All files are raw little-endian FP32. Layout under tests/data/phase1/:
 

@@ -126,62 +126,71 @@ float Transformer::forward(const float* tokens, const float* targets, int batch)
     const int H = m_cfg.heads, d = m_d_head, C4 = m_c4, L = m_cfg.layers;
     const int BT = B * T, BH = B * H;
     const float scale = 1.0f / std::sqrt(static_cast<double>(d));
-    m_batch = B;
 
-    m_tokens = Tensor({BT});
-    m_targets = Tensor({BT});
+    // Allocate the activation / scratch buffers once and reuse them across calls
+    // (reallocating every step would mean a synchronous cudaFree per tensor). They
+    // are only reallocated when the batch size changes.
+    if (!m_x.data() || m_batch != B) {
+        m_batch = B;
+
+        m_tokens = Tensor({BT});
+        m_targets = Tensor({BT});
+        m_x = Tensor({B, T, C});
+        m_logits = Tensor({B, T, V});
+        m_ce_probs = Tensor({B, T, V});
+        m_lnf_out = Tensor({B, T, C});
+        m_lnf_mean = Tensor({BT});
+        m_lnf_rstd = Tensor({BT});
+        m_loss_buf = Tensor({1});
+        m_scratch.q = Tensor({B, T, C});
+        m_scratch.d_logits = Tensor({B, T, V});
+        m_scratch.d_h = Tensor({B, T, C});
+        m_scratch.d_lnf_out = Tensor({B, T, C});
+        m_scratch.d_mlp1 = Tensor({B, T, C4});
+        m_scratch.d_gelu_out = Tensor({B, T, C4});
+        m_scratch.d_ln2_out = Tensor({B, T, C});
+        m_scratch.ln2_grad = Tensor({B, T, C});
+        m_scratch.d_h1 = Tensor({B, T, C});
+        m_scratch.d_ctxm = Tensor({B, T, C});
+        m_scratch.d_ctx = Tensor({BH, T, d});
+        m_scratch.d_probs = Tensor({BH, T, T});
+        m_scratch.d_vh = Tensor({BH, T, d});
+        m_scratch.d_scores = Tensor({BH, T, T});
+        m_scratch.d_qh = Tensor({BH, T, d});
+        m_scratch.d_kh = Tensor({BH, T, d});
+        m_scratch.dq = Tensor({B, T, C});
+        m_scratch.dk = Tensor({B, T, C});
+        m_scratch.dv = Tensor({B, T, C});
+        m_scratch.d_ln1_out = Tensor({B, T, C});
+        m_scratch.tmp = Tensor({B, T, C});
+        m_scratch.ln1_grad = Tensor({B, T, C});
+
+        for (int l = 0; l < L; ++l) {
+            m_ln1_out[l] = Tensor({B, T, C});
+            m_ln1_mean[l] = Tensor({BT});
+            m_ln1_rstd[l] = Tensor({BT});
+            m_qh[l] = Tensor({BH, T, d});
+            m_kh[l] = Tensor({BH, T, d});
+            m_vh[l] = Tensor({BH, T, d});
+            m_scores[l] = Tensor({BH, T, T});
+            m_probs[l] = Tensor({BH, T, T});
+            m_ctx[l] = Tensor({BH, T, d});
+            m_ctxm[l] = Tensor({B, T, C});
+            m_attn_out[l] = Tensor({B, T, C});
+            m_h1[l] = Tensor({B, T, C});
+            m_ln2_out[l] = Tensor({B, T, C});
+            m_ln2_mean[l] = Tensor({BT});
+            m_ln2_rstd[l] = Tensor({BT});
+            m_mlp1[l] = Tensor({B, T, C4});
+            m_gelu_out[l] = Tensor({B, T, C4});
+            m_mlp_out[l] = Tensor({B, T, C});
+            m_h2[l] = Tensor({B, T, C});
+        }
+    }
+
+    // Upload this call's inputs (buffers may be reused across calls).
     m_tokens.copyFromHost(tokens);
     m_targets.copyFromHost(targets);
-    m_x = Tensor({B, T, C});
-    m_logits = Tensor({B, T, V});
-    m_ce_probs = Tensor({B, T, V});
-    m_lnf_out = Tensor({B, T, C});
-    m_lnf_mean = Tensor({BT});
-    m_lnf_rstd = Tensor({BT});
-    m_scratch.q = Tensor({B, T, C});
-    m_scratch.d_logits = Tensor({B, T, V});
-    m_scratch.d_h = Tensor({B, T, C});
-    m_scratch.d_lnf_out = Tensor({B, T, C});
-    m_scratch.d_mlp1 = Tensor({B, T, C4});
-    m_scratch.d_gelu_out = Tensor({B, T, C4});
-    m_scratch.d_ln2_out = Tensor({B, T, C});
-    m_scratch.ln2_grad = Tensor({B, T, C});
-    m_scratch.d_h1 = Tensor({B, T, C});
-    m_scratch.d_ctxm = Tensor({B, T, C});
-    m_scratch.d_ctx = Tensor({BH, T, d});
-    m_scratch.d_probs = Tensor({BH, T, T});
-    m_scratch.d_vh = Tensor({BH, T, d});
-    m_scratch.d_scores = Tensor({BH, T, T});
-    m_scratch.d_qh = Tensor({BH, T, d});
-    m_scratch.d_kh = Tensor({BH, T, d});
-    m_scratch.dq = Tensor({B, T, C});
-    m_scratch.dk = Tensor({B, T, C});
-    m_scratch.dv = Tensor({B, T, C});
-    m_scratch.d_ln1_out = Tensor({B, T, C});
-    m_scratch.tmp = Tensor({B, T, C});
-    m_scratch.ln1_grad = Tensor({B, T, C});
-
-    for (int l = 0; l < L; ++l) {
-        m_ln1_out[l] = Tensor({B, T, C});
-        m_ln1_mean[l] = Tensor({BT});
-        m_ln1_rstd[l] = Tensor({BT});
-        m_qh[l] = Tensor({BH, T, d});
-        m_kh[l] = Tensor({BH, T, d});
-        m_vh[l] = Tensor({BH, T, d});
-        m_scores[l] = Tensor({BH, T, T});
-        m_probs[l] = Tensor({BH, T, T});
-        m_ctx[l] = Tensor({BH, T, d});
-        m_ctxm[l] = Tensor({B, T, C});
-        m_attn_out[l] = Tensor({B, T, C});
-        m_h1[l] = Tensor({B, T, C});
-        m_ln2_out[l] = Tensor({B, T, C});
-        m_ln2_mean[l] = Tensor({BT});
-        m_ln2_rstd[l] = Tensor({BT});
-        m_mlp1[l] = Tensor({B, T, C4});
-        m_gelu_out[l] = Tensor({B, T, C4});
-        m_mlp_out[l] = Tensor({B, T, C});
-        m_h2[l] = Tensor({B, T, C});
-    }
 
     // Embedding + positional embedding.
     embedding_forward(m_emb.data(), m_pos.data(), m_tokens.data(), m_x.data(), B, T, V, C);
@@ -227,10 +236,9 @@ float Transformer::forward(const float* tokens, const float* targets, int batch)
     layernorm_forward(h_in, m_lnf_gamma.data(), m_lnf_beta.data(), m_lnf_out.data(),
                       m_lnf_mean.data(), m_lnf_rstd.data(), BT, C, m_cfg.eps);
     gemm(m_lnf_out.data(), m_Whead.data(), m_logits.data(), BT, V, C, false, false);
-    Tensor loss_buf({1});
     softmax_cross_entropy_forward(m_logits.data(), m_targets.data(), m_ce_probs.data(),
-                                  loss_buf.data(), BT, V);
-    const std::vector<float> loss_host = loss_buf.copyToHost();
+                                  m_loss_buf.data(), BT, V);
+    const std::vector<float> loss_host = m_loss_buf.copyToHost();
     return loss_host[0];
 }
 
