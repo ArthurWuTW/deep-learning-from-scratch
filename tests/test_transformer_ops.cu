@@ -99,7 +99,7 @@ void runLayernorm(const std::string& dir, const char* name, int b, int t, int c)
     const int rows = b * t;
     Tensor x({b, t, c}), gamma({c}), beta({c});
     Tensor y({b, t, c}), mean({rows}), rstd({rows});
-    Tensor d_y({b, t, c}), d_x({b, t, c});
+    Tensor d_y({b, t, c}), d_x({b, t, c}), d_gamma({c}), d_beta({c});
     loadInto(dir + "/x.bin", x);
     loadInto(dir + "/gamma.bin", gamma);
     loadInto(dir + "/beta.bin", beta);
@@ -117,11 +117,15 @@ void runLayernorm(const std::string& dir, const char* name, int b, int t, int c)
            maxAbsError(rstd.copyToHost(), readBin(dir + "/rstd_ref.bin", rows)));
 
     layernorm_backward(x.data(), d_y.data(), gamma.data(), mean.data(), rstd.data(), d_x.data(),
-                       rows, c);
+                       d_gamma.data(), d_beta.data(), rows, c);
     CUDA_CHECK(cudaDeviceSynchronize());
     report(std::string(name) + " bwd d_x",
            maxAbsError(d_x.copyToHost(), readBin(dir + "/d_x_ref.bin",
                                                  static_cast<std::size_t>(rows) * c)));
+    report(std::string(name) + " bwd d_gamma",
+           maxAbsError(d_gamma.copyToHost(), readBin(dir + "/d_gamma_ref.bin", c)));
+    report(std::string(name) + " bwd d_beta",
+           maxAbsError(d_beta.copyToHost(), readBin(dir + "/d_beta_ref.bin", c)));
 }
 
 void runGelu(const std::string& dir, const char* name, int b, int t, int c) {

@@ -18,12 +18,12 @@ endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O2")
 set(CMAKE_CUDA_FLAGS_RELEASE "-O2")
 
-# Phase 1: tiled GEMM + batched tiled GEMM verification.
+# Tiled GEMM + batched tiled GEMM verification.
 add_executable(test_gemm tests/test_gemm.cu src/gemm.cu src/tensor.cu)
 target_include_directories(test_gemm PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(test_gemm PRIVATE GEMM_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/phase1")
 
-# Phase 2: transformer ops (embedding, layernorm, gelu, head split/merge,
+# Transformer ops (embedding, layernorm, gelu, head split/merge,
 # causal softmax, fused softmax cross-entropy) verification.
 add_executable(test_transformer_ops tests/test_transformer_ops.cu
     src/embedding.cu src/layernorm.cu src/gelu.cu src/head_split.cu
@@ -31,3 +31,23 @@ add_executable(test_transformer_ops tests/test_transformer_ops.cu
 target_include_directories(test_transformer_ops PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(test_transformer_ops PRIVATE
     PHASE2_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/phase2")
+
+# Full 2-layer Pre-LN transformer + AdamW single-step verification.
+add_executable(test_transformer tests/test_transformer.cu
+    src/transformer.cu src/adamw.cu src/elementwise.cu
+    src/embedding.cu src/layernorm.cu src/gelu.cu src/head_split.cu
+    src/causal_softmax.cu src/softmax_cross_entropy.cu src/gemm.cu src/tensor.cu)
+target_include_directories(test_transformer PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(test_transformer PRIVATE
+    PHASE3_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/phase3/transformer")
+
+# MNIST end-to-end training pipeline (Linear -> ReLU -> Linear ->
+# SoftmaxCrossEntropy, trained with SGD).
+add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp
+    cuda/linear_layer.cu cuda/gemm.cu cuda/transpose.cu cuda/relu.cu
+    cuda/softmax_cross_entropy.cu cuda/sgd.cu)
+target_include_directories(train_mnist PRIVATE ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+target_compile_definitions(train_mnist PRIVATE
+    MNIST_DATA_DIR="${CMAKE_SOURCE_DIR}/data/mnist"
+    MODEL_DIR="${CMAKE_SOURCE_DIR}/models/mnist")

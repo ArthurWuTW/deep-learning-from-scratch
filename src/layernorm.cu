@@ -104,6 +104,29 @@ __global__ void layernorm_backward_kernel(const float* __restrict__ x, const flo
     }
 }
 
+// d_gamma[j] = sum_i d_y[i, j] * xhat[i, j]; d_beta[j] = sum_i d_y[i, j].
+// One thread per column; deterministic.
+__global__ void layernorm_gamma_beta_kernel(const float* __restrict__ x,
+                                           const float* __restrict__ d_y,
+                                           const float* __restrict__ mean,
+                                           const float* __restrict__ rstd,
+                                           float* __restrict__ d_gamma, float* __restrict__ d_beta,
+                                           int rows, int cols) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= cols) {
+        return;
+    }
+    float dg = 0.0f;
+    float db = 0.0f;
+    for (int i = 0; i < rows; ++i) {
+        const float xhat = (x[static_cast<std::size_t>(i) * cols + j] - mean[i]) * rstd[i];
+        dg += d_y[static_cast<std::size_t>(i) * cols + j] * xhat;
+        db += d_y[static_cast<std::size_t>(i) * cols + j];
+    }
+    d_gamma[j] = dg;
+    d_beta[j] = db;
+}
+
 }  // namespace
 
 void layernorm_forward(const float* x, const float* gamma, const float* beta, float* y,
@@ -118,12 +141,17 @@ void layernorm_forward(const float* x, const float* gamma, const float* beta, fl
 }
 
 void layernorm_backward(const float* x, const float* d_y, const float* gamma, const float* mean,
-                        const float* rstd, float* d_x, int rows, int cols) {
+                        const float* rstd, float* d_x, float* d_gamma, float* d_beta, int rows,
+                        int cols) {
     if (rows <= 0 || cols <= 0) {
         throw std::invalid_argument("layernorm_backward: rows and cols must be positive");
     }
     const int shared_bytes = cols * sizeof(float);
     layernorm_backward_kernel<<<rows, kThreads, shared_bytes>>>(x, d_y, gamma, mean, rstd, d_x,
                                                                 cols);
+    CUDA_CHECK_LAST_ERROR();
+    layernorm_gamma_beta_kernel<<<(cols + kThreads - 1) / kThreads, kThreads>>>(x, d_y, mean, rstd,
+                                                                               d_gamma, d_beta, rows,
+                                                                               cols);
     CUDA_CHECK_LAST_ERROR();
 }

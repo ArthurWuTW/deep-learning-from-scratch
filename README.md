@@ -1,165 +1,206 @@
 # deep-learning-from-scratch
 
-A C++ project for implementing deep learning from scratch.
+A decoder-only Transformer (GPT-style) built from scratch in **C++17 + CUDA (FP32)**,
+verified against PyTorch on character-level **TinyShakespeare**. No cuBLAS, cuDNN,
+Thrust, or Eigen — all matrix math and neural-network ops are raw CUDA kernels.
 
-## Project Structure
+## Phases
+
+| Phase | Scope | Status |
+|-------|-------|--------|
+| 1 | `Tensor` + tiled / batched tiled GEMM | done |
+| 2 | Transformer ops: embedding+pos, LayerNorm, GELU, head split/merge, causal softmax, fused softmax cross-entropy | done |
+| 3 | Full 2-layer Pre-LN Transformer + AdamW single-step | done |
+| 4 | End-to-end TinyShakespeare training + autoregressive generation | upcoming |
+
+Every kernel is verified against PyTorch FP32 golden `.bin` files. Ops are checked to
+`max_abs_error < 1e-5`; the full-transformer step is checked on gradients (`< 1e-5`)
+and updated weights (`< 1e-3`, see the note under [Verification](#verification)).
+
+## Project structure
 
 ```
 .
 ├── CMakeLists.txt
-├── include/        # Public headers (Tensor, GEMM, CUDA utils)
-├── src/            # Main source code
-├── cuda/           # CUDA kernels
-├── scripts/        # Build script + reference data generation
+├── include/        # New: *.cuh (Tensor, GEMM, ops, AdamW, Transformer)
+│                   # Legacy: *.h (MNIST pipeline)
+├── src/            # New: *.cu (kernels + ops + Transformer)
+│                   # Legacy: *.cpp (MNIST training + old tests)
+├── cuda/           # Legacy: MNIST CUDA kernels
+├── scripts/
+│   ├── prepare_data.py                    # download + tokenize TinyShakespeare
+│   ├── generate_gemm_reference.py         # Phase 1 goldens
+│   ├── generate_transformer_ops_reference.py  # Phase 2 goldens
+│   └── generate_transformer_reference.py  # Phase 3 goldens
 ├── tests/
-│   └── data/       # PyTorch FP32 .bin golden references (generated)
-├── docs/           # Documentation
-└── third_party/    # External dependencies
+│   ├── test_gemm.cu                       # Phase 1
+│   ├── test_transformer_ops.cu            # Phase 2
+│   ├── test_transformer.cu                # Phase 3
+│   └── data/                              # generated PyTorch .bin goldens
+├── data/            # TinyShakespeare (input.txt, train.bin, val.bin, vocab.txt) + legacy mnist/
+└── models/          # legacy MNIST weights
 ```
 
-## CUDA Kernels
+## CUDA kernels & ops
 
-All matrices are row-major FP32.
+All tensors are row-major FP32 in GPU memory. `Tensor` (RAII, up to 4-D, move-only)
+owns the device buffer and provides `zero()`, `copyFromHost`, `copyToHost`, `copyFrom`.
 
-### GEMM (`cuda/gemm.cu`)
+### GEMM (`include/kernels.cuh`, `src/gemm.cu`)
 
-Computes $C = AB$ for $A \in \mathbb{R}^{M \times K}$, $B \in \mathbb{R}^{K \times N}$, $C \in \mathbb{R}^{M \times N}$:
+Shared-memory tiled GEMM, `TILE_SIZE = 16`, with zero-padded boundary checks so odd
+(non-tile-aligned) dimensions are handled. Templated on the operand layouts:
 
-$$C_{ij} = \sum_{t=1}^{K} A_{it} B_{tj}$$
+```
+gemm_kernel<TransA, TransB>          C = A * B   (2-D)
+batched_gemm_kernel<TransA, TransB>  C[b] = A[b] * B[b]   (blockIdx.z = batch)
+```
 
-16x16 tiled kernel: each block loads 16x16 tiles of $A$ and $B$ into shared
-memory, and each thread accumulates one element of $C$ over the $K/16$ tiles.
+`TransA`/`TransB` select whether `A`/`B` are stored transposed (e.g. `NT` computes
+`A @ Bᵀ`). Host launchers: `gemm(...)` and `batched_gemm(..., stride_a, stride_b,
+stride_c, ...)`.
 
-### Transpose (`cuda/transpose.cu`)
+### Embedding + positional embedding (`include/embedding.cuh`, `src/embedding.cu`)
 
-Computes $O = I^{\top}$, i.e. $O_{ji} = I_{ij}$. One thread per element.
+`out[b,t,c] = emb[tok[b,t], c] + pos[t, c]`. Backward computes `d_emb` (scatter-add
+over positions, deterministic) and `d_pos` (sum over the batch).
 
-### LinearLayer (`cuda/linear_layer.cu`)
+### LayerNorm (`include/layernorm.cuh`, `src/layernorm.cu`)
 
-Fully-connected layer $Y = XW + b$ with $X \in \mathbb{R}^{B \times D_{in}}$,
-$W \in \mathbb{R}^{D_{in} \times D_{out}}$, $b \in \mathbb{R}^{1 \times D_{out}}$:
+One block per row, shared-memory tree reductions. Forward outputs `y`, and caches
+`mean` and `rstd = 1/sqrt(var + eps)` (biased variance, matching PyTorch). Backward
+outputs `d_x`, `d_gamma`, `d_beta`:
 
-- **He initialization** (for ReLU): $W_{ij} \sim \mathcal{U}(-\sqrt{1/D_{in}},\ \sqrt{1/D_{in}})$, $b_j = 0$.
-  Keeps activation variance $\approx 1$ through the layer.
-- **Forward**: $Y_{ij} = \big(\sum_{t=1}^{D_{in}} X_{it} W_{tj}\big) + b_j$ —
-  the same 16x16 tiled GEMM, with the bias added in the epilogue (fused into
-  the global-memory write, avoiding a separate read-modify-write pass).
-- **Backward** (given upstream gradient $dY = \partial L / \partial Y$):
-  - $dX = dY\, W^{\top}$, i.e. $dX_{it} = \sum_{j} dY_{ij} W_{tj}$
-  - $dW = X^{\top} dY$, i.e. $dW_{tj} = \sum_{i} X_{it} dY_{ij}$
-  - $db_j = \sum_{i=1}^{B} dY_{ij}$ — reduction along the batch axis (axis 0);
-    one thread per output column accumulates over all $B$ rows.
+```
+xhat = (x - mean) * rstd
+d_x     = rstd * (gamma * d_y - mean(gamma * d_y) - xhat * mean(gamma * d_y * xhat))
+d_gamma = sum_rows(d_y * xhat)
+d_beta  = sum_rows(d_y)
+```
 
-### ReLU (`cuda/relu.cu`)
+### GELU (`include/gelu.cuh`, `src/gelu.cu`)
 
-Element-wise activation $A = \max(0, Z)$, one thread per element.
+Exact erf form (matches `torch.nn.functional.gelu`):
+`y = 0.5 * x * (1 + erf(x / sqrt(2)))`.
 
-- **Forward**: $A_{ij} = \max(0, Z_{ij})$; the input $Z$ is cached.
-- **Backward**: $dZ_{ij} = (Z_{ij} > 0) \,? \, dA_{ij} : 0$ — the mask is
-  derived directly from the cached input, so no separate mask buffer is stored.
+### Head split / merge (`include/head_split.cuh`, `src/head_split.cu`)
 
-### SoftmaxCrossEntropy (`cuda/softmax_cross_entropy.cu`)
+Pure layout transforms for multi-head attention:
+`(B, T, C) <-> (B*H, T, d_head)` where `C = H * d_head`.
 
-Fused softmax + cross-entropy loss. $Z \in \mathbb{R}^{B \times C}$ (logits),
-$y_i \in \{0, \dots, C-1\}$ (labels, stored as FP32), one block per sample.
+### Causal softmax (`include/causal_softmax.cuh`, `src/causal_softmax.cu`)
 
-- **Forward** (single kernel, softmax and cross-entropy fused):
-  1. $m_i = \max_j Z_{i,j}$ — shifts the exponentials so `exp()` cannot overflow.
-  2. $P_{i,j} = \dfrac{e^{Z_{i,j} - m_i}}{\sum_k e^{Z_{i,k} - m_i}}$ — written out
-     and cached for backward.
-  3. Row loss $-\log P_{i,y_i} = m_i - Z_{i,y_i} + \log \sum_k e^{Z_{i,k} - m_i}$,
-     written to a per-row partial buffer, then reduced by a second deterministic
-     kernel (one block, strided partial sums + shared-memory tree) and scaled by
-     $1/B$: $\text{loss} = \dfrac{1}{B} \sum_i -\log P_{i,y_i}$.
-- **Backward**: the gradient simplifies to the numerically stable form
-  $$dZ_{i,j} = \frac{1}{B}\big(P_{i,j} - \mathbb{I}_{j = y_i}\big)$$
-  one thread per element.
+Softmax over the last axis with a causal mask (`j > i` set to `-inf`), so position `i`
+attends only to `j <= i`. Max-shifted for numerical stability. Backward is the standard
+`d_scores = probs * (d_probs - sum(d_probs * probs))` (masked entries are exactly 0).
 
-### SGD (`cuda/sgd.cu`)
+### Fused softmax cross-entropy (`include/softmax_cross_entropy.cuh`, `src/softmax_cross_entropy.cu`)
 
-Stochastic gradient descent, one thread per element.
+Fused softmax + mean cross-entropy. Forward writes `P` and the scalar mean loss
+(row max shift keeps `exp()` in range); backward is the stable
+`dZ = (1/B) * (P - onehot(y))`.
 
-- **Plain**: $W_{\text{idx}} \mathrel{-}= \text{lr} \cdot dW_{\text{idx}}$.
-- **Momentum** (optional, `SGD(lr, momentum)`): a per-parameter velocity buffer
-  is allocated lazily and kept between `update()` calls:
-  $v_{\text{idx}} = \mu\, v_{\text{idx}} + dW_{\text{idx}}$, then
-  $W_{\text{idx}} \mathrel{-}= \text{lr} \cdot v_{\text{idx}}$
-  (matches `torch.optim.SGD` with momentum, no Nesterov).
+### Elementwise helpers (`include/elementwise.cuh`, `src/elementwise.cu`)
 
-### MNIST end-to-end pipeline (`src/train_mnist.cpp`)
+`add_to`, `add_inplace`, `scale_inplace`, `add_bias` (bias broadcast over rows), and
+`colsum` (column reduction). Used to assemble the Transformer.
 
-Wires the layers into a full train/eval loop:
-`Linear(784, 256) -> ReLU -> Linear(256, 10) -> SoftmaxCrossEntropy`, trained
-with `SGD` (lr = 0.1, momentum = 0.9, mini-batch $B = 64$).
+### AdamW (`include/adamw.cuh`, `src/adamw.cu`)
 
-- **Data** (`src/mnist.cpp`): reads the raw MNIST idx files with `std::ifstream`.
-  The idx headers are big-endian, so each 4-byte field is assembled byte by
-  byte (a byte-swap on little-endian hosts). Pixels are normalized to
-  $[0, 1]$ by dividing by 255.
-- **Training loop**: each epoch shuffles the 60,000 training indices
-  (`std::mt19937`, fixed seed), splits them into mini-batches of 64, and runs
-  Forward -> Loss -> Backward -> SGD step -> `zeroGrad()` per batch.
-- **Evaluation**: after each epoch the model is run over the 10,000-image test
-  set (argmax of the logits vs. the label); the epoch's average training loss
-  and the test accuracy are printed.
-- **Model save**: after training, the four weight tensors are written as raw
-  little-endian FP32 `.bin` files to `models/mnist/`
-  (`fc1_weight.bin`, `fc1_bias.bin`, `fc2_weight.bin`, `fc2_bias.bin`).
-- **Acceptance**: the run exits non-zero unless the final test accuracy is
-  $\ge 97.5\%$ and no batch loss is NaN/Inf. A typical 10-epoch run reaches
-  ~98.3% with the loss decreasing smoothly (0.24 -> 0.01).
+Decoupled weight decay, matching `torch.optim.AdamW` exactly:
+
+```
+m = beta1*m + (1-beta1)*g ;  v = beta2*v + (1-beta2)*g^2
+p = p * (1 - weight_decay*lr)
+p = p - (lr / (1-beta1^t)) * m / (sqrt(v) / sqrt(1-beta2^t) + eps)
+```
+
+### 2-layer Pre-LN Transformer (`include/transformer.cuh`, `src/transformer.cu`)
+
+Assembles the ops into a decoder-only stack:
+
+```
+x = Embedding(tokens) + PosEmb
+for each layer:
+    h1 = x + Attention(LayerNorm1(x))      # causal multi-head self-attention
+    x  = h1 + MLP(LayerNorm2(h1))          # Linear -> GELU -> Linear
+logits = Whead * LayerNorm_final(x)
+loss   = mean softmax cross-entropy(logits, targets)
+```
+
+`forward()` caches every activation; `backward()` fills all parameter gradients. The
+optimizer step is applied separately with `adamw_step`.
+
+## Verification
+
+Each test loads PyTorch-generated FP32 `.bin` goldens, runs the CUDA op(s), and asserts
+`max_abs_error` below the threshold:
+
+- `test_gemm` — 2-D and 3-D batched GEMM, `NN/NT/TN/TT`, odd + tile-aligned shapes
+  (`< 1e-5`).
+- `test_transformer_ops` — every op's forward output and backward gradient
+  (`< 1e-5`).
+- `test_transformer` — one forward + backward + AdamW step on a dummy batch. The
+  forward loss matches exactly and all 29 parameter **gradients** match to `< 1e-5`.
+  The **updated weights** are checked at `< 1e-3`: the AdamW update `g/(|g|+eps)`
+  amplifies the ~1e-7 FP32 gradient difference on elements with very small gradients,
+  so updated weights differ by a few e-4 even though the forward, backward, and AdamW
+  are all correct (a manual FP64 AdamW on the C++ gradient reproduces the C++ updated
+  weight to ~2e-7).
 
 ## Requirements
 
 - CMake >= 3.16
-- C++17 compatible compiler (GCC, Clang, MSVC)
-- NVIDIA GPU + CUDA toolkit (builds for the local GPU architecture)
-- Python 3 with PyTorch (only to generate reference data)
+- C++17 / CUDA 17 compatible toolchain (GCC + NVIDIA CUDA toolkit; builds for the local
+  GPU architecture via `CMAKE_CUDA_ARCHITECTURES native`)
+- Python 3 with PyTorch (only to generate reference data and prepare the dataset)
 
-## Generate Reference Data
+## Data preparation
 
 ```bash
-python3 scripts/generate_reference.py                        # GEMM references
-python3 scripts/generate_linear_reference.py                # LinearLayer references
-python3 scripts/generate_relu_reference.py                  # ReLU references
-python3 scripts/generate_softmax_cross_entropy_reference.py # SoftmaxCrossEntropy references
-python3 scripts/generate_sgd_reference.py                   # SGD references
+python3 scripts/prepare_data.py
+```
+
+Downloads TinyShakespeare into `data/input.txt` (if missing), builds the sorted
+character vocabulary (`vocab_size = 65`), and writes `data/train.bin` (90%),
+`data/val.bin` (10%), and `data/vocab.txt` as raw `uint8` token IDs.
+
+## Generate reference data
+
+```bash
+python3 scripts/generate_gemm_reference.py            # Phase 1 (tests/data/phase1)
+python3 scripts/generate_transformer_ops_reference.py # Phase 2 (tests/data/phase2)
+python3 scripts/generate_transformer_reference.py     # Phase 3 (tests/data/phase3)
 ```
 
 ## Build
 
 ```bash
-./scripts/build.sh          # configure + build
-./scripts/build.sh --run    # also run all tests (test_gemm, test_linear_layer,
-                            # test_relu, test_softmax_cross_entropy, test_sgd)
+cmake -S . -B build
+cmake --build build -j"$(nproc)"
 ```
 
 ## Run
 
 ```bash
 ./build/test_gemm
-./build/test_linear_layer
-./build/test_relu
-./build/test_softmax_cross_entropy
-./build/test_sgd
+./build/test_transformer_ops
+./build/test_transformer
+```
+
+Each prints a per-case `max_abs_error` and exits non-zero on any failure.
+
+## Legacy: MNIST pipeline
+
+The original MNIST project (Linear -> ReLU -> Linear -> SoftmaxCrossEntropy, trained
+with SGD) is still present and buildable under the `train_mnist` target
+(`src/*.cpp` + `cuda/*.cu` + `include/*.h`):
+
+```bash
 ./build/train_mnist [num_epochs]   # default 10 epochs
 ```
 
-`train_mnist` expects the raw MNIST idx files under `data/mnist/`
-(`train-images-idx3-ubyte`, `train-labels-idx1-ubyte`,
-`t10k-images-idx3-ubyte`, `t10k-labels-idx1-ubyte`).
-
-- `test_gemm` verifies the tiled GEMM kernel against PyTorch FP32 references
-  (`max_abs_error < 1e-5`, tile-aligned and odd dimensions).
-- `test_linear_layer` verifies `LinearLayer` (He init, forward with bias
-  fused into the GEMM epilogue, backward dX/dW/db) against PyTorch FP32
-  references at MNIST scale (B=64, D_in=784, D_out=256) and odd dimensions
-  (`max_abs_error < 1e-5`).
-- `test_relu` verifies `ReLU` (forward, backward from the cached `Z > 0`
-  mask) against PyTorch FP32 references (`max_abs_error < 1e-5`).
-- `test_softmax_cross_entropy` verifies the fused softmax + cross-entropy
-  kernel (P, mean loss, and the stable `dZ = (1/B)(P - onehot)` gradient,
-  with logits scaled so `exp()` would overflow without the max shift)
-  against PyTorch FP32 references (`max_abs_error < 1e-5`).
-- `test_sgd` verifies `SGD` (plain and momentum, 3 steps, state persisted
-  across steps) against PyTorch FP32 references (`max_abs_error < 1e-5`).
+It expects the raw MNIST idx files under `data/mnist/`. Its reference generators are
+the remaining `scripts/generate_*_reference.py` scripts (`generate_reference.py`,
+`generate_linear_reference.py`, `generate_relu_reference.py`,
+`generate_sgd_reference.py`, `generate_softmax_cross_entropy_reference.py`).

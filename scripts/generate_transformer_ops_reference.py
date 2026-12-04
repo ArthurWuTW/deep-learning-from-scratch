@@ -61,7 +61,9 @@ def gen_layernorm(b: int, t: int, c: int) -> None:
     mean_ref = x.mean(-1)
     rstd_ref = (x.var(-1, unbiased=False) + EPS).rsqrt()
     x_req = x.clone().requires_grad_(True)
-    F.layer_norm(x_req, (c,), gamma, beta, EPS).backward(d_y)
+    g_req = gamma.clone().requires_grad_(True)
+    b_req = beta.clone().requires_grad_(True)
+    F.layer_norm(x_req, (c,), g_req, b_req, EPS).backward(d_y)
     d = case_dir(f"layernorm_b{b}_t{t}_c{c}")
     save(x, f"{d}/x.bin")
     save(gamma, f"{d}/gamma.bin")
@@ -71,6 +73,8 @@ def gen_layernorm(b: int, t: int, c: int) -> None:
     save(rstd_ref, f"{d}/rstd_ref.bin")
     save(d_y, f"{d}/d_y.bin")
     save(x_req.grad, f"{d}/d_x_ref.bin")
+    save(g_req.grad, f"{d}/d_gamma_ref.bin")
+    save(b_req.grad, f"{d}/d_beta_ref.bin")
 
 
 def gen_gelu(b: int, t: int, c: int) -> None:
