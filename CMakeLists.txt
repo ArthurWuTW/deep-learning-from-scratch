@@ -39,4 +39,5 @@ add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp
     cuda/linear_layer.cu cuda/gemm.cu cuda/transpose.cu cuda/relu.cu
     cuda/softmax_cross_entropy.cu cuda/sgd.cu)
 target_include_directories(train_mnist PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-target_compile_definitions(train_mnist PRIVATE MNIST_DATA_DIR="${CMAKE_SOURCE_DIR}/data/mnist")
+target_compile_definitions(train_mnist PRIVATE MNIST_DATA_DIR="${CMAKE_SOURCE_DIR}/data/mnist"
+    MODEL_DIR="${CMAKE_SOURCE_DIR}/models/mnist")

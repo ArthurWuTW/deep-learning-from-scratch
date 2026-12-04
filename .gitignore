@@ -20,3 +20,6 @@ tests/data/
 
 # MNIST raw data (download into data/mnist/)
 data/
+
+# Trained model weights (regenerate by running train_mnist)
+models/

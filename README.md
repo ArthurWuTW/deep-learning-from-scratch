@@ -100,7 +100,11 @@ with `SGD` (lr = 0.1, momentum = 0.9, mini-batch $B = 64$).
   (`std::mt19937`, fixed seed), splits them into mini-batches of 64, and runs
   Forward -> Loss -> Backward -> SGD step -> `zeroGrad()` per batch.
 - **Evaluation**: after each epoch the model is run over the 10,000-image test
-  set (argmax of the logits vs. the label) and the accuracy is reported.
+  set (argmax of the logits vs. the label); the epoch's average training loss
+  and the test accuracy are printed.
+- **Model save**: after training, the four weight tensors are written as raw
+  little-endian FP32 `.bin` files to `models/mnist/`
+  (`fc1_weight.bin`, `fc1_bias.bin`, `fc2_weight.bin`, `fc2_bias.bin`).
 - **Acceptance**: the run exits non-zero unless the final test accuracy is
   $\ge 97.5\%$ and no batch loss is NaN/Inf. A typical 10-epoch run reaches
   ~98.3% with the loss decreasing smoothly (0.24 -> 0.01).

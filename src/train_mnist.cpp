@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <numeric>
 #include <random>
@@ -20,6 +22,10 @@
 #define MNIST_DATA_DIR "data/mnist"
 #endif
 
+#ifndef MODEL_DIR
+#define MODEL_DIR "models/mnist"
+#endif
+
 namespace {
 
 constexpr int kInput = 784;
@@ -34,6 +40,18 @@ constexpr unsigned kSeed = 42;
 
 float readLoss(const SoftmaxCrossEntropy& loss_fn) {
     return loss_fn.loss().copyToHost().front();
+}
+
+// Saves a tensor as raw little-endian FP32 (project .bin convention).
+bool saveTensor(const Tensor& t, const std::string& path) {
+    const std::vector<float> host = t.copyToHost();
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(host.data()),
+              static_cast<std::streamsize>(host.size() * sizeof(float)));
+    return out.good();
 }
 
 // Copies dataset rows indices[first + i] into x (count x 784) and the
@@ -124,7 +142,6 @@ int main(int argc, char** argv) {
     std::mt19937 rng(kSeed);
 
     std::cout << "initial test accuracy: " << 100.0 * evaluate(fc1, relu, fc2, test) << "%\n";
-    std::cout << "epoch  train_loss  test_acc\n";
 
     float test_accuracy = 0.0f;
     for (int epoch = 1; epoch <= epochs; ++epoch) {
@@ -174,9 +191,20 @@ int main(int argc, char** argv) {
         const double seconds = std::chrono::duration<double>(end - start).count();
         const float mean_loss = static_cast<float>(epoch_loss / num_batches);
         test_accuracy = evaluate(fc1, relu, fc2, test);
-        std::cout << epoch << "  " << mean_loss << "  " << 100.0 * test_accuracy << "%  ("
-                  << seconds << "s)\n";
+        std::cout << "epoch " << epoch << "/" << epochs << ": avg loss " << mean_loss
+                  << ", test acc " << 100.0 * test_accuracy << "% (" << seconds << "s)\n";
     }
+
+    std::filesystem::create_directories(MODEL_DIR);
+    if (!saveTensor(fc1.weight(), std::string(MODEL_DIR) + "/fc1_weight.bin") ||
+        !saveTensor(fc1.bias(), std::string(MODEL_DIR) + "/fc1_bias.bin") ||
+        !saveTensor(fc2.weight(), std::string(MODEL_DIR) + "/fc2_weight.bin") ||
+        !saveTensor(fc2.bias(), std::string(MODEL_DIR) + "/fc2_bias.bin")) {
+        std::cerr << "failed to save model to " << MODEL_DIR << "\n";
+        return 1;
+    }
+    std::cout << "model saved to " << MODEL_DIR << "/ (fc1_weight, fc1_bias, fc2_weight, "
+              << "fc2_bias .bin)\n";
 
     std::cout << "Final test accuracy: " << 100.0 * test_accuracy << "%\n";
     if (test_accuracy < kMinTestAccuracy) {
