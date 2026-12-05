@@ -1,44 +1,62 @@
 # deep-learning-from-scratch
 
-A decoder-only Transformer (GPT-style) built from scratch in **C++17 + CUDA (FP32)**,
-verified against PyTorch on character-level **TinyShakespeare**. No cuBLAS, cuDNN,
-Thrust, or Eigen — all matrix math and neural-network ops are raw CUDA kernels.
+Decoder-only Transformers built from scratch in **C++17 + CUDA (FP32)**. No cuBLAS,
+cuDNN, Thrust, or Eigen — all matrix math and neural-network ops are raw CUDA kernels,
+verified against PyTorch FP32 golden `.bin` files. Two model tracks live in this repo:
+
+- **v1 — TinyShakespeare**: a 2-layer Pre-LN GPT on character-level text with an
+  end-to-end training + sampling loop (`train_shakespeare`).
+- **v2 — TinyStories**: a 6-layer Llama-style decoder-only transformer (~30M params:
+  RMSNorm + RoPE + SwiGLU, tied embedding/LM head) trained on BPE-encoded TinyStories
+  (`train_tinystories`) with **KV-cache autoregressive generation** (temperature /
+  top-k / top-p sampling).
 
 ## What's inside
 
 | Component | Description |
 |-----------|-------------|
-| `Tensor` + GEMM | Row-major FP32 device tensor (RAII) and a shared-memory tiled / batched GEMM |
-| Transformer ops | Embedding + positional, LayerNorm, GELU, head split/merge, causal softmax, fused softmax cross-entropy |
-| Transformer | Full 2-layer Pre-LN decoder-only stack with cached forward and full backward |
+| `Tensor` + GEMM | Row-major FP32 device tensor (RAII, CUDA-memory-pool backed) and a register-blocked tiled / batched GEMM |
+| Transformer ops (v1) | Embedding + positional, LayerNorm, GELU, head split/merge, causal softmax, fused softmax cross-entropy |
+| Transformer (v1) | Full 2-layer Pre-LN decoder-only stack with cached forward and full backward |
+| Modern LLM ops (v2) | RMSNorm, RoPE, SwiGLU, plain softmax, global gradient norm + clip |
+| Llama-style model (v2) | 6-layer decoder-only stack (RMSNorm + RoPE + SwiGLU, tied embedding), forward/backward, warmup+cosine AdamW, grad clipping |
 | AdamW | Decoupled weight decay, matching `torch.optim.AdamW` |
-| Training & generation | End-to-end TinyShakespeare training loop and autoregressive text sampling |
+| KV-cache inference (v2) | Incremental single-token decode with cached K/V + `generate_with_kv_cache` (temperature / top-k / top-p) |
+| Training & generation | TinyShakespeare loop (`train_shakespeare`) and TinyStories training loop (`train_tinystories`) |
 
 Every kernel is verified against PyTorch FP32 golden `.bin` files. Ops are checked to
-`max_abs_error < 1e-5`; the full-transformer step is checked on gradients (`< 1e-5`)
-and updated weights (`< 1e-3`, see the note under [Verification](#verification)).
+`max_abs_error < 1e-5`; the full-model steps are checked on gradients (see
+[Verification](#verification)). The v2 KV-cache decode path is verified to reproduce
+the full forward pass exactly.
 
 ## Project structure
 
 ```
 .
 ├── CMakeLists.txt
-├── include/        # New: *.cuh (Tensor, GEMM, ops, AdamW, Transformer, DataLoader)
+├── include/        # New: *.cuh (Tensor, GEMM, ops, AdamW, Transformer, LLM model, loaders)
 │                   # Legacy: *.h (MNIST pipeline)
-├── src/            # New: *.cu (kernels + ops + Transformer + data loader + training)
+├── src/            # New: *.cu (kernels + ops + models + data loaders + training)
 │                   # Legacy: *.cpp (MNIST training + old tests)
 ├── cuda/           # Legacy: MNIST CUDA kernels
 ├── scripts/
-│   ├── prepare_data.py                    # download + tokenize TinyShakespeare
+│   ├── prepare_data.py                    # download + tokenize TinyShakespeare (v1)
+│   ├── prepare_tinystories.py             # download + BPE-encode TinyStories (v2)
 │   ├── generate_gemm_reference.py         # GEMM goldens
 │   ├── generate_transformer_ops_reference.py  # transformer-ops goldens
-│   └── generate_transformer_reference.py  # full-transformer goldens
+│   ├── generate_transformer_reference.py  # full-transformer goldens (v1)
+│   └── generate_v2_phase2_reference.py    # Llama-model step goldens (v2)
 ├── tests/
 │   ├── test_gemm.cu                       # GEMM verification
 │   ├── test_transformer_ops.cu            # transformer-ops verification
-│   ├── test_transformer.cu                # full-transformer verification
+│   ├── test_transformer.cu                # full-transformer verification (v1)
+│   ├── test_v2_phase1.cu                  # modern LLM kernels verification (v2)
+│   ├── test_v2_phase2.cu                  # Llama-model forward/backward verification (v2)
+│   ├── test_v2_phase3_kv.cu               # KV-cache decode equivalence check (v2)
 │   └── data/                              # generated PyTorch .bin goldens
-├── data/            # TinyShakespeare (input.txt, train.bin, val.bin, vocab.txt) + legacy mnist/
+├── data/            # v2: TinyStories BPE tokens (train.bin, val.bin, vocab_decode.bin)
+│                   # v1/legacy: TinyShakespeare + mnist/
+├── checkpoints/     # v2 training checkpoints (raw .bin, gitignored)
 └── models/          # legacy MNIST weights
 ```
 
@@ -46,11 +64,20 @@ and updated weights (`< 1e-3`, see the note under [Verification](#verification))
 
 All tensors are row-major FP32 in GPU memory. `Tensor` (RAII, up to 4-D, move-only)
 owns the device buffer and provides `zero()`, `copyFromHost`, `copyToHost`, `copyFrom`.
+Allocation goes through a **CUDA memory pool** (`cudaMallocAsync`/`cudaFreeAsync` with
+the release threshold set to infinity): the training loop allocates and frees hundreds
+of tensors per step (the `(N, vocab)` logits buffers alone are ~800 MB each), and plain
+`cudaMalloc`/`cudaFree` — whose free implicitly synchronises the whole device —
+dominated step time. With the pool, cached blocks are reused stream-ordered
+(551 → 183 ms/step on the RTX 4060 Ti).
 
 ### GEMM (`include/kernels.cuh`, `src/gemm.cu`)
 
-Shared-memory tiled GEMM, `TILE_SIZE = 16`, with zero-padded boundary checks so odd
-(non-tile-aligned) dimensions are handled. Templated on the operand layouts:
+Register-blocked tiled GEMM: one block computes a 64×64 tile of `C`, shared memory
+holds 64×16 slabs of `A`/`B`, and each thread keeps a 4×4 register micro-tile, so
+every shared-memory load feeds 16 multiply-adds (~8 TFLOPS on 4096³ FP32). Zero-padded
+boundary checks handle odd (non-tile-aligned) dimensions. Templated on the operand
+layouts:
 
 ```
 gemm_kernel<TransA, TransB>          C = A * B   (2-D)
@@ -163,6 +190,97 @@ samples text from it:
 only reallocated when the batch size changes), so a training step does no per-step
 `cudaMalloc`/`cudaFree`.
 
+## v2: Llama-style model on TinyStories
+
+### Modern LLM kernels (`include/llm_kernels.cuh`, `src/llm_kernels.cu`)
+
+- **RMSNorm** — one block per row, shared-memory tree reductions (warp shuffles are
+  not reliable on this driver/toolkit combination). Backward writes `d_x` in place
+  over `d_y` and reduces `d_gamma` in double precision; its `x` argument must be the
+  **pre-norm** input, since `rstd` is recomputed from it.
+- **RoPE** — rotates Q and K of `(B, H, T, d_head)` by the absolute position of each
+  slot; element `j` pairs with `j + d_head/2`. One launch covers Q and K; the backward
+  is the transpose rotation. The cos/sin tables are `(len, d_head/2)` and can be
+  extended past the training window for generation (`ensure_rope_tables`).
+- **SwiGLU** — `out = silu(gate) * up`; the fused backward writes both `d_gate` and
+  `d_up`.
+- **Plain softmax** — row-wise, no causal mask; used by the KV-cache decode step,
+  whose query row attends to every cached position.
+- **Global gradient norm + clip** — L2 norm over the concatenation of all parameter
+  gradients, with an in-place clip. The norm, the clip decision and the scale all stay
+  on the device (three stream-ordered launches over a caller-owned scratch buffer), so
+  a training step never stalls on a `cudaMemcpy`.
+
+### Llama-style model (`include/llm_model.cuh`, `src/llm_model.cu`)
+
+A 6-layer decoder-only transformer, ~30M parameters:
+
+```
+d_model = 384, n_heads = 6 (d_head = 64), d_ff = 1024, seq_len = 256, vocab = 50257
+RMSNorm (eps 1e-5) + RoPE (base 10000) + SwiGLU, tied embedding / LM head
+
+x -> RMSNorm1 -> attention (QKV, RoPE, causal softmax) -> + x
+  -> RMSNorm2 -> SwiGLU FFN -> + x
+logits = RMSNorm_final(x) @ wte^T
+loss   = mean cross-entropy
+```
+
+`forward()` caches every activation (including each block's pre-norm input);
+`backward()` mirrors it in reverse and fills all parameter gradients. The tied
+embedding receives two contributions (LM head + gather scatter-add). On top of that:
+
+- `adamw_step_all(lr_peak, warmup, total, step, wd)` — linear warmup then cosine
+  decay, one `adamw_step` per parameter over persistent moment buffers. The bias
+  correction counts updates from 1 (`step + 1`, torch convention).
+- `clip_grad_norm(max_norm)` — one call clips every gradient; it returns the
+  **pre-clip** global norm.
+
+### BPE data loader (`include/bpe_data_loader.cuh`, `src/bpe_data_loader.cu`)
+
+Reads the TinyStories pipeline outputs: `uint16` token streams (`train.bin` 20M
+tokens, `val.bin` 1M) loaded into FP32 IDs, and `vocab_decode.bin` (a
+`uint32 vocab_size` header followed by `vocab_size` entries of
+`uint16 byte_len` + UTF-8 bytes) into an id → text table, so C++ can decode without a
+BPE encoder. Provides `sampleBpeBatch`, `makeBpeValidationBatches` and a host-side
+`bpeBatchLoss`.
+
+### KV-cache inference & generation (`llm_model.cuh`)
+
+```
+KVCache { max_len, pos, k[l], v[l] }   // per layer (1, n_heads, max_len, d_head)
+decode_step(token, cache, logits_out)  // one token at cache.pos, appends K/V
+generate_with_kv_cache(prompt, max_new_tokens, cfg, rng)
+```
+
+`decode_step` replays the stack for a single token: the attention reads all cached
+positions with a plain softmax (no causal mask — everything cached is in the past),
+and RoPE is applied at the absolute position via a table offset. Generation samples
+with `SamplingConfig { temperature, top_k, top_p, stop_token }`: temperature scaling
+(≤ 0 selects greedy), top-k filtering, then top-p (nucleus) filtering, renormalised
+and drawn host-side. The KV decode path is verified to reproduce the full forward
+pass's logits exactly (`test_v2_phase3_kv`).
+
+### TinyStories training & generation (`src/train_tinystories.cu`)
+
+- **Optimizer**: AdamW (`betas = (0.9, 0.95)`, `eps = 1e-8`, `weight_decay = 0.01`),
+  `lr` peak `3e-4` with 500-step linear warmup + cosine decay, gradient clip at 1.0.
+- **Batching**: `batch = 16`, `seq_len = 256`, random next-token batches from
+  `train.bin`; GPT-2 style init (weights `~ N(0, 0.02)`, RMSNorm gammas `= 1`).
+- **Validation**: mean CE over a fixed 64-batch subset of `val.bin` (~262k tokens),
+  every 500 steps; training stops once `val_loss < 2.2`.
+- **Checkpoints**: raw `.bin` files in `checkpoints/` — a small header (magic,
+  version, step, val_loss, model config) followed by every parameter as row-major
+  float32 in a fixed order (`wte`, `gamma_final`, then per layer `gamma1, gamma2, wq,
+  wk, wv, wo, wgate, wup, wdown`). Saved every 2000 steps, plus `best.bin` when the
+  target is reached.
+- **Generation**: three stories at `temperature = 0.8`, `top_k = 40`, `top_p = 0.95`,
+  each seeded with a random 24-token window of the training text and decoded through
+  `vocab_decode.bin`.
+
+On a single RTX 4060 Ti a step takes ~183 ms (batch 16 × seq 256). Batch 32 exceeds
+the 16 GB card because of the three `(N, vocab)` buffers (logits, softmax probs,
+logit gradients).
+
 ## Verification
 
 Each test loads PyTorch-generated FP32 `.bin` goldens, runs the CUDA op(s), and asserts
@@ -180,6 +298,20 @@ Each test loads PyTorch-generated FP32 `.bin` goldens, runs the CUDA op(s), and 
   are all correct (a manual FP64 AdamW on the C++ gradient reproduces the C++ updated
   weight to ~2e-7).
 
+v2 tests (`scripts/generate_v2_phase2_reference.py` regenerates the goldens):
+
+- `test_v2_phase1` — the modern LLM kernels (GEMM, RMSNorm, RoPE, SwiGLU, global
+  gradient clip) against FP32 goldens, 22 cases. Gradients and norms span many orders
+  of magnitude, so they are compared scaled by the largest reference magnitude.
+- `test_v2_phase2` — the full 6-layer model against a PyTorch reference for one
+  mean-cross-entropy step: real TinyStories tokens, forward intermediates per block,
+  the loss, and **every parameter gradient** (70 cases, all at `|g|/|ref| = 1.0000`),
+  plus gradient clipping and the warmup+cosine schedule.
+- `test_v2_phase3_kv` — the KV-cache decode path reproduces the full forward pass:
+  feeding a context through `forward()` and again token-by-token through
+  `decode_step()` + `KVCache` yields identical logits at every position (max abs diff
+  0.0 over 64 positions).
+
 ## Requirements
 
 - CMake >= 3.16
@@ -189,6 +321,8 @@ Each test loads PyTorch-generated FP32 `.bin` goldens, runs the CUDA op(s), and 
 
 ## Data preparation
 
+v1 (TinyShakespeare, character-level):
+
 ```bash
 python3 scripts/prepare_data.py
 ```
@@ -197,12 +331,26 @@ Downloads TinyShakespeare into `data/input.txt` (if missing), builds the sorted
 character vocabulary (`vocab_size = 65`), and writes `data/train.bin` (90%),
 `data/val.bin` (10%), and `data/vocab.txt` as raw `uint8` token IDs.
 
+v2 (TinyStories, gpt2 BPE):
+
+```bash
+python3 scripts/prepare_tinystories.py
+```
+
+Fetches TinyStoriesV2-GPT4 with HTTP range requests (the train split is ~2.2 GB but
+only the first ~84 MB of text yields the 20M-token budget; a multi-byte UTF-8
+character straddling a chunk boundary is carried into the next request) and encodes
+it with tiktoken. Writes `data/train.bin` (20M `uint16` tokens), `data/val.bin` (1M),
+and `data/vocab_decode.bin` (id → UTF-8 text table, so C++ decodes without a BPE
+encoder). Requires `tiktoken` and `numpy`.
+
 ## Generate reference data
 
 ```bash
 python3 scripts/generate_gemm_reference.py            # GEMM goldens (tests/data/phase1)
 python3 scripts/generate_transformer_ops_reference.py # transformer-ops goldens (tests/data/phase2)
 python3 scripts/generate_transformer_reference.py     # full-transformer goldens (tests/data/phase3)
+python3 scripts/generate_v2_phase2_reference.py       # v2 model-step goldens (tests/data/v2_phase2)
 ```
 
 ## Build
@@ -218,11 +366,16 @@ cmake --build build -j"$(nproc)"
 ./build/test_gemm
 ./build/test_transformer_ops
 ./build/test_transformer
+./build/test_v2_phase1        # modern LLM kernels (needs tests/data/v2_phase1 goldens)
+./build/test_v2_phase2        # v2 model step  (needs tests/data/v2_phase2 goldens)
+./build/test_v2_phase3_kv     # KV-cache decode equivalence (self-contained)
 ```
 
-Each prints a per-case `max_abs_error` and exits non-zero on any failure.
+Each prints a per-case error and exits non-zero on any failure.
 
 ### Train & generate
+
+v1 — TinyShakespeare:
 
 ```bash
 ./build/train_shakespeare [max_steps] [eval_interval]
@@ -233,6 +386,20 @@ the training-loss EMA and the validation loss every `eval_interval` steps. It st
 soon as the validation loss drops below `1.6` (or after `max_steps`, default 40000),
 then prints a few autoregressive Shakespeare-style samples (`temperature=0.8`). On a
 single RTX 4060 Ti it reaches the target in roughly 9k steps (~35 s, ~4 ms/step).
+
+v2 — TinyStories:
+
+```bash
+./build/train_tinystories [max_steps] [eval_interval] [log_interval]
+```
+
+Trains the 6-layer Llama-style model on BPE-encoded TinyStories (`batch=16`,
+`seq_len=256`, AdamW with warmup + cosine, grad clip 1.0), printing the training loss
+and the validation loss every `eval_interval` steps. It stops as soon as `val_loss`
+drops below `2.2` (or after `max_steps`, default 60000), saves `.bin` checkpoints in
+`checkpoints/` along the way (`best.bin` when the target is reached), then generates
+three stories with the KV cache (`temperature=0.8`, `top_k=40`, `top_p=0.95`) and
+prints them decoded. Exits 0 when the target was reached.
 
 ## Legacy: MNIST pipeline
 
