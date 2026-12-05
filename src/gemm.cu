@@ -6,47 +6,145 @@
 
 namespace {
 
-// One block computes a TILE_SIZE x TILE_SIZE tile of C. Each thread
-// accumulates one output element over the K dimension, reading TILE_SIZE x
-// TILE_SIZE tiles of A and B through shared memory. Out-of-bounds loads are
-// zero-padded so odd (non-tile-aligned) dimensions are handled correctly.
+constexpr int kThreadsX = GEMM_BN / GEMM_TN;  // 16 threads across a C row
+constexpr int kThreadsY = GEMM_BM / GEMM_TM;  // 16 threads down a C column
+
+// One thread block computes a GEMM_BM x GEMM_BN tile of C (GEMM_BM = 64 rows,
+// GEMM_BN = 64 cols) with GEMM_BK = 16 K-slices per shared-memory step.
+//
+// Thread (tx, ty) owns the register micro-tile
+//     C[row0 + i][col0 + j],  i in [0, GEMM_TM), j in [0, GEMM_TN)
+// with row0 = ty * GEMM_TM and col0 = tx * GEMM_TN, i.e. 16 output values
+// held in registers. Every GEMM_BK-step loads GEMM_BM * GEMM_BK values of A
+// and GEMM_BK * GEMM_BN values of B (GEMM_BK + GEMM_BM loads per thread each)
+// and performs GEMM_TM * GEMM_TN * GEMM_BK multiply-adds, so shared memory
+// traffic is amortised over a 4x4 register tile.
+//
+// Shared-memory rows are padded by one element (stride GEMM_BK + 1) so that
+// the column-wise B access pattern is conflict-free.
 template <bool TransA, bool TransB>
 __device__ void gemm_tiled_body(const float* __restrict__ a, const float* __restrict__ b,
                                 float* __restrict__ c, int m, int n, int k) {
-    __shared__ float tile_a[TILE_SIZE][TILE_SIZE];
-    __shared__ float tile_b[TILE_SIZE][TILE_SIZE];
+    __shared__ float tile_a[GEMM_BM][GEMM_BK + 1];
+    __shared__ float tile_b[GEMM_BK][GEMM_BN + 1];
 
-    const int row = blockIdx.y * TILE_SIZE + threadIdx.y;
-    const int col = blockIdx.x * TILE_SIZE + threadIdx.x;
+    const int tx = threadIdx.x;  // 0 .. kThreadsX - 1
+    const int ty = threadIdx.y;  // 0 .. kThreadsY - 1
+    const int tid = ty * kThreadsX + tx;
 
-    float sum = 0.0f;
-    const int num_tiles = (k + TILE_SIZE - 1) / TILE_SIZE;
-    for (int t = 0; t < num_tiles; ++t) {
-        const int k_a = t * TILE_SIZE + threadIdx.x;  // K index of the A tile element
-        const int k_b = t * TILE_SIZE + threadIdx.y;  // K index of the B tile element
-        if (TransA) {
-            // A stored K x M: A(row, k_a) = a[k_a * m + row]
-            tile_a[threadIdx.y][threadIdx.x] = (row < m && k_a < k) ? a[k_a * m + row] : 0.0f;
-        } else {
-            // A stored M x K: A(row, k_a) = a[row * k + k_a]
-            tile_a[threadIdx.y][threadIdx.x] = (row < m && k_a < k) ? a[row * k + k_a] : 0.0f;
+    const int row0 = blockIdx.y * GEMM_BM + ty * GEMM_TM;  // first C row of this thread
+    const int col0 = blockIdx.x * GEMM_BN + tx * GEMM_TN;  // first C col of this thread
+
+    // Slab loaders. Each slab holds BM * BK (A) or BK * BN (B) elements, so the
+    // GEMM_BLOCK_THREADS threads split it into kA_elems / kB_elems rounds. Round
+    // e of thread tid owns linear slab index e * GEMM_BLOCK_THREADS + tid, which
+    // is decomposed row-major. Because GEMM_BLOCK_THREADS is a multiple of both
+    // GEMM_BK and GEMM_BN, consecutive threads always land on consecutive
+    // columns of the same slab row, so every global load is coalesced.
+    constexpr int kA_elems = GEMM_BM * GEMM_BK / GEMM_BLOCK_THREADS;  // 4
+    constexpr int kB_elems = GEMM_BK * GEMM_BN / GEMM_BLOCK_THREADS;  // 4
+
+    float accum[GEMM_TM][GEMM_TN];
+#pragma unroll
+    for (int i = 0; i < GEMM_TM; ++i) {
+#pragma unroll
+        for (int j = 0; j < GEMM_TN; ++j) {
+            accum[i][j] = 0.0f;
         }
-        if (TransB) {
-            // B stored N x K: B(k_b, col) = b[col * k + k_b]
-            tile_b[threadIdx.y][threadIdx.x] = (k_b < k && col < n) ? b[col * k + k_b] : 0.0f;
-        } else {
-            // B stored K x N: B(k_b, col) = b[k_b * n + col]
-            tile_b[threadIdx.y][threadIdx.x] = (k_b < k && col < n) ? b[k_b * n + col] : 0.0f;
+    }
+
+    const int num_k_steps = (k + GEMM_BK - 1) / GEMM_BK;
+    for (int step = 0; step < num_k_steps; ++step) {
+        const int k_base = step * GEMM_BK;
+
+        // ---- load the A slab: tile_a[row][k] ----
+        float a_frag[kA_elems];
+#pragma unroll
+        for (int e = 0; e < kA_elems; ++e) {
+            const int flat = e * GEMM_BLOCK_THREADS + tid;
+            const int row_local = flat / GEMM_BK;   // 0 .. GEMM_BM - 1
+            const int k_local = flat % GEMM_BK;     // 0 .. GEMM_BK - 1
+            const int row_glob = blockIdx.y * GEMM_BM + row_local;
+            const int k_glob = k_base + k_local;
+            const bool ok = (row_glob < m) && (k_glob < k);
+            // A(row, k) = a[k * m + row] when TransA, else a[row * k + k].
+            // NB: index by k_glob, not k_local. k_local is the offset within the
+            // current K slab; the global K coordinate is k_base + k_local.
+            const float* src = TransA ? a + static_cast<long long>(k_glob) * m + row_glob
+                                      : a + static_cast<long long>(row_glob) * k + k_glob;
+            a_frag[e] = ok ? *src : 0.0f;
         }
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < TILE_SIZE; ++i) {
-            sum += tile_a[threadIdx.y][i] * tile_b[i][threadIdx.x];
+        for (int e = 0; e < kA_elems; ++e) {
+            const int flat = e * GEMM_BLOCK_THREADS + tid;
+            tile_a[flat / GEMM_BK][flat % GEMM_BK] = a_frag[e];
+        }
+
+        // ---- load the B slab: tile_b[k][col] ----
+        float b_frag[kB_elems];
+#pragma unroll
+        for (int e = 0; e < kB_elems; ++e) {
+            const int flat = e * GEMM_BLOCK_THREADS + tid;
+            const int k_local = flat / GEMM_BN;     // 0 .. GEMM_BK - 1
+            const int col_local = flat % GEMM_BN;   // 0 .. GEMM_BN - 1
+            const int col_glob = blockIdx.x * GEMM_BN + col_local;
+            const int k_glob = k_base + k_local;
+            const bool ok = (col_glob < n) && (k_glob < k);
+            // B(k, col) = b[col * k + k] when TransB, else b[k * n + col].
+            // NB: index by col_glob, not col_local -- with more than one column
+            // block the two differ, and col_local would read block 0's data.
+            const float* src = TransB ? b + static_cast<long long>(col_glob) * k + k_glob
+                                      : b + static_cast<long long>(k_glob) * n + col_glob;
+            b_frag[e] = ok ? *src : 0.0f;
+        }
+        // A sync is required before the tile_b stores: threads may still be
+        // reading tile_a from the previous step's multiply-accumulate.
+        __syncthreads();
+#pragma unroll
+        for (int e = 0; e < kB_elems; ++e) {
+            const int flat = e * GEMM_BLOCK_THREADS + tid;
+            tile_b[flat / GEMM_BN][flat % GEMM_BN] = b_frag[e];
         }
         __syncthreads();
+
+        // ---- register-blocked multiply-accumulate over the K slab ----
+#pragma unroll
+        for (int kk = 0; kk < GEMM_BK; ++kk) {
+            float a_reg[GEMM_TM];
+            float b_reg[GEMM_TN];
+#pragma unroll
+            for (int i = 0; i < GEMM_TM; ++i) {
+                a_reg[i] = tile_a[ty * GEMM_TM + i][kk];
+            }
+#pragma unroll
+            for (int j = 0; j < GEMM_TN; ++j) {
+                b_reg[j] = tile_b[kk][tx * GEMM_TN + j];
+            }
+#pragma unroll
+            for (int i = 0; i < GEMM_TM; ++i) {
+#pragma unroll
+                for (int j = 0; j < GEMM_TN; ++j) {
+                    accum[i][j] += a_reg[i] * b_reg[j];
+                }
+            }
+        }
     }
-    if (row < m && col < n) {
-        c[row * n + col] = sum;
+
+    // ---- write the register tile back to C ----
+#pragma unroll
+    for (int i = 0; i < GEMM_TM; ++i) {
+        const int row = row0 + i;
+        if (row >= m) {
+            continue;
+        }
+#pragma unroll
+        for (int j = 0; j < GEMM_TN; ++j) {
+            const int col = col0 + j;
+            if (col < n) {
+                c[static_cast<long long>(row) * n + col] = accum[i][j];
+            }
+        }
     }
 }
 
@@ -67,8 +165,8 @@ __global__ void batched_gemm_kernel(const float* __restrict__ a, const float* __
 
 template <bool TransA, bool TransB>
 void launchGemm(const float* a, const float* b, float* c, int m, int n, int k) {
-    dim3 block(TILE_SIZE, TILE_SIZE);
-    dim3 grid((n + TILE_SIZE - 1) / TILE_SIZE, (m + TILE_SIZE - 1) / TILE_SIZE);
+    dim3 block(kThreadsX, kThreadsY);
+    dim3 grid((n + GEMM_BN - 1) / GEMM_BN, (m + GEMM_BM - 1) / GEMM_BM);
     gemm_kernel<TransA, TransB><<<grid, block>>>(a, b, c, m, n, k);
     CUDA_CHECK_LAST_ERROR();
 }
@@ -76,10 +174,10 @@ void launchGemm(const float* a, const float* b, float* c, int m, int n, int k) {
 template <bool TransA, bool TransB>
 void launchBatchedGemm(const float* a, const float* b, float* c, int batch, int m, int n, int k,
                        long long stride_a, long long stride_b, long long stride_c) {
-    dim3 block(TILE_SIZE, TILE_SIZE);
-    dim3 grid((n + TILE_SIZE - 1) / TILE_SIZE, (m + TILE_SIZE - 1) / TILE_SIZE, batch);
-    batched_gemm_kernel<TransA, TransB><<<grid, block>>>(a, b, c, batch, m, n, k,
-                                                         stride_a, stride_b, stride_c);
+    dim3 block(kThreadsX, kThreadsY);
+    dim3 grid((n + GEMM_BN - 1) / GEMM_BN, (m + GEMM_BM - 1) / GEMM_BM, batch);
+    batched_gemm_kernel<TransA, TransB><<<grid, block>>>(a, b, c, batch, m, n, k, stride_a,
+                                                         stride_b, stride_c);
     CUDA_CHECK_LAST_ERROR();
 }
 
@@ -120,8 +218,7 @@ void batched_gemm(const float* a, const float* b, float* c, int batch, int m, in
         }
     } else {
         if (trans_b) {
-            launchBatchedGemm<false, true>(a, b, c, batch, m, n, k, stride_a, stride_b,
-                                           stride_c);
+            launchBatchedGemm<false, true>(a, b, c, batch, m, n, k, stride_a, stride_b, stride_c);
         } else {
             launchBatchedGemm<false, false>(a, b, c, batch, m, n, k, stride_a, stride_b,
                                             stride_c);

@@ -50,6 +50,24 @@ target_include_directories(train_shakespeare PRIVATE ${CMAKE_SOURCE_DIR}/include
 target_compile_definitions(train_shakespeare PRIVATE
     DATA_DIR="${CMAKE_SOURCE_DIR}/data")
 
+# v2 Phase 1: register-blocked GEMM, RMSNorm, RoPE, SwiGLU and global
+# gradient clipping verification.
+add_executable(test_v2_phase1 tests/test_v2_phase1.cu
+    src/gemm.cu src/llm_kernels.cu src/tensor.cu)
+target_include_directories(test_v2_phase1 PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(test_v2_phase1 PRIVATE
+    V2_PHASE1_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/v2_phase1")
+
+# v2 Phase 2: 6-layer Llama-style model assembly, tied embedding/LM head,
+# gradient accumulation, clipping and warmup+cosine AdamW.
+add_executable(test_v2_phase2 tests/test_v2_phase2.cu
+    src/llm_model.cu src/llm_kernels.cu src/gemm.cu src/tensor.cu
+    src/embedding.cu src/head_split.cu src/causal_softmax.cu
+    src/softmax_cross_entropy.cu src/adamw.cu src/elementwise.cu)
+target_include_directories(test_v2_phase2 PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(test_v2_phase2 PRIVATE
+    V2_PHASE2_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/v2_phase2")
+
 # MNIST end-to-end training pipeline (Linear -> ReLU -> Linear ->
 # SoftmaxCrossEntropy, trained with SGD).
 add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp

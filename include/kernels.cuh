@@ -2,7 +2,7 @@
 
 #include <cuda_runtime.h>
 
-// Shared-memory tiled GEMM kernels.
+// High-throughput tiled + register-blocked GEMM kernels.
 //
 // Computes C = A * B where C is M x N:
 //   TransA = false: A is M x K row-major,  A(i, k) = a[i * K + k]
@@ -10,10 +10,21 @@
 //   TransB = false: B is K x N row-major,  B(k, j) = b[k * N + j]
 //   TransB = true:  B is N x K row-major,  B(k, j) = b[j * K + k]
 //
-// Out-of-bounds tiles (odd, non-tile-aligned dimensions) are zero-padded in
-// shared memory, so no element of C is ever corrupted by garbage reads.
+// One thread block computes a BM x BN tile of C. Shared memory holds a
+// BM x BK slab of A and a BK x BN slab of B; each thread keeps a TM x TN
+// register micro-tile of C, so every shared-memory load feeds TM * TN
+// multiply-adds instead of one.
+//
+// Out-of-bounds loads are zero-padded in shared memory and out-of-bounds
+// stores are skipped, so odd (non-tile-aligned) dimensions stay correct.
 
-constexpr int TILE_SIZE = 16;
+constexpr int GEMM_BM = 64;   // C rows per block
+constexpr int GEMM_BN = 64;   // C cols per block
+constexpr int GEMM_BK = 16;   // K depth per shared-memory step
+constexpr int GEMM_TM = 4;    // C rows per thread
+constexpr int GEMM_TN = 4;    // C cols per thread
+
+constexpr int GEMM_BLOCK_THREADS = (GEMM_BM / GEMM_TM) * (GEMM_BN / GEMM_TN);  // 256
 
 template <bool TransA, bool TransB>
 __global__ void gemm_kernel(const float* __restrict__ a, const float* __restrict__ b,
