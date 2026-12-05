@@ -48,6 +48,13 @@ void rope_backward(float* d_q, float* d_k, const float* cos_table, const float* 
 // out = silu(gate) * up = gate / (1 + exp(-gate)) * up
 void swiglu_forward(const float* gate, const float* up, float* out, int64_t count);
 
+// --------------------------------------------------------------- softmax --
+// Plain row-wise softmax over the last dimension: out[r, j] =
+// exp(x[r, j] - max_r) / sum_j exp(x[r, j] - max_r). No causal mask; used by
+// the KV-cache decode step, whose query row attends to every cached position.
+// One block per row; the row is staged in dynamic shared memory (cols floats).
+void softmax_forward(const float* x, float* out, int rows, int cols);
+
 // Fused backward: d_gate and d_up are both written (not accumulated).
 void swiglu_backward(const float* gate, const float* up, const float* d_out, float* d_gate,
                      float* d_up, int64_t count);

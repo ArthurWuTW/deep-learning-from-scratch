@@ -354,6 +354,62 @@ void swiglu_forward(const float* gate, const float* up, float* out, int64_t coun
     CUDA_CHECK_LAST_ERROR();
 }
 
+// ---------------------------------------------------------------- softmax --
+//
+// One block per row. The row is staged in dynamic shared memory (cols
+// floats), reduced with the same shared-memory tree as everywhere else in
+// this file, and normalized in place. The max shift keeps exp() in range.
+__global__ void softmax_kernel(const float* __restrict__ x, float* __restrict__ out, int cols) {
+    extern __shared__ float s_x[];
+    __shared__ float s_red[kBlockSize];
+    const int row = blockIdx.x;
+    const float* x_row = x + static_cast<int64_t>(row) * cols;
+
+    float local_max = -INFINITY;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        const float v = x_row[j];
+        s_x[j] = v;
+        local_max = fmaxf(local_max, v);
+    }
+    s_red[threadIdx.x] = local_max;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            s_red[threadIdx.x] = fmaxf(s_red[threadIdx.x], s_red[threadIdx.x + s]);
+        }
+        __syncthreads();
+    }
+    const float m = s_red[0];
+
+    float local_sum = 0.0f;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        const float e = expf(s_x[j] - m);
+        s_x[j] = e;
+        local_sum += e;
+    }
+    s_red[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            s_red[threadIdx.x] += s_red[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    const float inv_sum = 1.0f / s_red[0];
+    float* out_row = out + static_cast<int64_t>(row) * cols;
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        out_row[j] = s_x[j] * inv_sum;
+    }
+}
+
+void softmax_forward(const float* x, float* out, int rows, int cols) {
+    if (rows <= 0 || cols <= 0) {
+        throw std::invalid_argument("softmax_forward: rows and cols must be positive");
+    }
+    softmax_kernel<<<rows, kBlockSize, cols * sizeof(float)>>>(x, out, cols);
+    CUDA_CHECK_LAST_ERROR();
+}
+
 void swiglu_backward(const float* gate, const float* up, const float* d_out, float* d_gate,
                      float* d_up, int64_t count) {
     if (count <= 0) {

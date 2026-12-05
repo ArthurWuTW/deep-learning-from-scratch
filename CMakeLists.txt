@@ -68,6 +68,25 @@ target_include_directories(test_v2_phase2 PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_compile_definitions(test_v2_phase2 PRIVATE
     V2_PHASE2_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data/v2_phase2")
 
+# v2 Phase 3: KV-cache decode path vs the full forward pass.
+add_executable(test_v2_phase3_kv tests/test_v2_phase3_kv.cu
+    src/llm_model.cu src/llm_kernels.cu src/gemm.cu src/tensor.cu
+    src/embedding.cu src/head_split.cu src/causal_softmax.cu
+    src/softmax_cross_entropy.cu src/adamw.cu src/elementwise.cu)
+target_include_directories(test_v2_phase3_kv PRIVATE ${CMAKE_SOURCE_DIR}/include)
+
+# v2 Phase 3: TinyStories training with periodic validation + checkpoints,
+# and KV-cache autoregressive generation (top-k / top-p sampling).
+add_executable(train_tinystories src/train_tinystories.cu
+    src/llm_model.cu src/llm_kernels.cu src/gemm.cu src/tensor.cu
+    src/embedding.cu src/head_split.cu src/causal_softmax.cu
+    src/softmax_cross_entropy.cu src/adamw.cu src/elementwise.cu
+    src/bpe_data_loader.cu)
+target_include_directories(train_tinystories PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(train_tinystories PRIVATE
+    DATA_DIR="${CMAKE_SOURCE_DIR}/data"
+    CHECKPOINT_DIR="${CMAKE_SOURCE_DIR}/checkpoints")
+
 # MNIST end-to-end training pipeline (Linear -> ReLU -> Linear ->
 # SoftmaxCrossEntropy, trained with SGD).
 add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp

@@ -1,6 +1,32 @@
 #include "tensor.cuh"
 
+#include <mutex>
 #include <stdexcept>
+
+namespace {
+
+// The training loop allocates and frees hundreds of tensors per step (the
+// (N, vocab) logits buffers alone are ~800 MB each). Plain cudaMalloc/cudaFree
+// unmaps and remaps device memory and cudaFree implicitly synchronises the
+// whole device, which dominates step time. A CUDA memory pool makes both
+// operations stream-ordered bookkeeping: freed blocks stay cached and are
+// reused by the next allocation of the same size class.
+void initDeviceMemPool() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        cudaMemPool_t pool = nullptr;
+        CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device));
+        // Never return cached memory to the OS; the pool only grows on demand.
+        // cudaMallocAsync/cudaFreeAsync on the default stream draw from (and
+        // return to) exactly this pool.
+        uint64_t threshold = ~0ULL;
+        CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold));
+    });
+}
+
+}  // namespace
 
 Tensor::Tensor(std::vector<int64_t> shape) : m_dims(std::move(shape)) {
     if (m_dims.size() > static_cast<std::size_t>(kMaxDims)) {
@@ -16,13 +42,14 @@ Tensor::Tensor(std::vector<int64_t> shape) : m_dims(std::move(shape)) {
         m_strides[i] = m_strides[i + 1] * m_dims[i + 1];
     }
     if (numElements() > 0) {
-        CUDA_CHECK(cudaMalloc(&m_data, byteCount()));
+        initDeviceMemPool();
+        CUDA_CHECK(cudaMallocAsync(&m_data, byteCount(), nullptr));
     }
 }
 
 Tensor::~Tensor() {
     if (m_data != nullptr) {
-        CUDA_CHECK(cudaFree(m_data));
+        CUDA_CHECK(cudaFreeAsync(m_data, nullptr));
     }
 }
 

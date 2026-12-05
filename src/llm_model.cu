@@ -1,6 +1,8 @@
 #include "llm_model.cuh"
 
+#include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 
 #include "adamw.cuh"
@@ -42,17 +44,107 @@ __global__ void embed_scatter_kernel(const float* __restrict__ d_out,
     atomicAdd(d_wte + static_cast<int64_t>(tokens[token]) * d_model + c, d_out[idx]);
 }
 
-// In-place scaling, used for the 1/sqrt(d_head) attention scale.
+// In-place scaling, used for the 1/sqrt(d_head) attention scale. Grid-strided
+// so the blocks_for() cap on the grid size cannot skip elements.
 __global__ void scale_kernel(float* __restrict__ x, int64_t n, float factor) {
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < n) x[idx] *= factor;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
+         idx += stride) {
+        x[idx] *= factor;
+    }
 }
 
-// out = a + b. Used for the two residual connections.
+// out = a + b. Used for the two residual connections. Grid-strided like
+// scale_kernel.
 __global__ void add_kernel(float* __restrict__ out, const float* __restrict__ a,
                            const float* __restrict__ b, int64_t n) {
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
+         idx += stride) {
+        out[idx] = a[idx] + b[idx];
+    }
+}
+
+// Appends one token's K and V rows to a (1, heads, max_len, d_head) cache
+// plane at position `pos`. k_new / v_new are (1, heads, 1, d_head) contiguous;
+// the cache plane is addressed as (heads, max_len, d_head).
+__global__ void kv_append_kernel(const float* __restrict__ k_new, const float* __restrict__ v_new,
+                                 float* __restrict__ k_cache, float* __restrict__ v_cache,
+                                 int heads, int dh, int pos, int max_len) {
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx < n) out[idx] = a[idx] + b[idx];
+    if (idx >= static_cast<int64_t>(heads) * dh) {
+        return;
+    }
+    const int64_t hh = idx / dh;
+    const int64_t j = idx % dh;
+    const int64_t dst = (hh * max_len + pos) * dh + j;
+    k_cache[dst] = k_new[idx];
+    v_cache[dst] = v_new[idx];
+}
+
+// Host-side next-token sampling: temperature scaling, optional top-k and
+// top-p (nucleus) filtering, then a uniform draw. temperature <= 0 is greedy.
+int sample_from_logits(const float* logits, int vocab, const SamplingConfig& cfg,
+                       std::mt19937& rng) {
+    if (cfg.temperature <= 0.0f) {
+        int best = 0;
+        for (int i = 1; i < vocab; ++i) {
+            if (logits[i] > logits[best]) best = i;
+        }
+        return best;
+    }
+    float maxv = logits[0];
+    for (int i = 1; i < vocab; ++i) maxv = std::max(maxv, logits[i]);
+    std::vector<double> probs(static_cast<std::size_t>(vocab));
+    double sum = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        probs[static_cast<std::size_t>(i)] =
+            std::exp((static_cast<double>(logits[i]) - maxv) / cfg.temperature);
+        sum += probs[static_cast<std::size_t>(i)];
+    }
+    // top-k: keep only the k highest-probability tokens
+    if (cfg.top_k > 0 && cfg.top_k < vocab) {
+        std::nth_element(probs.begin(), probs.begin() + (vocab - cfg.top_k), probs.end());
+        const double cutoff = probs[static_cast<std::size_t>(vocab - cfg.top_k)];
+        sum = 0.0;
+        for (int i = 0; i < vocab; ++i) {
+            if (probs[static_cast<std::size_t>(i)] < cutoff) {
+                probs[static_cast<std::size_t>(i)] = 0.0;
+            }
+            sum += probs[static_cast<std::size_t>(i)];
+        }
+    }
+    // top-p: walk tokens in decreasing probability until the cumulative mass
+    // reaches top_p, then drop everything beyond the nucleus
+    if (cfg.top_p > 0.0f && cfg.top_p < 1.0f && sum > 0.0) {
+        std::vector<int> order(static_cast<std::size_t>(vocab));
+        std::iota(order.begin(), order.end(), 0);
+        std::sort(order.begin(), order.end(),
+                  [&probs](int a, int b) { return probs[static_cast<std::size_t>(a)] >
+                                                        probs[static_cast<std::size_t>(b)]; });
+        double cum = 0.0;
+        int keep_upto = vocab - 1;
+        for (int i = 0; i < vocab; ++i) {
+            cum += probs[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])] / sum;
+            if (cum >= cfg.top_p) {
+                keep_upto = i;
+                break;
+            }
+        }
+        for (int i = keep_upto + 1; i < vocab; ++i) {
+            probs[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])] = 0.0;
+        }
+        sum = 0.0;
+        for (int i = 0; i < vocab; ++i) sum += probs[static_cast<std::size_t>(i)];
+    }
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    const double r = dist(rng) * sum;
+    double c = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        c += probs[static_cast<std::size_t>(i)];
+        if (r < c) return i;
+    }
+    return vocab - 1;
 }
 
 // Owns the device-side pointer/size arrays that the gradient-clipping kernels
@@ -133,16 +225,20 @@ LlamaModel::LlamaModel(const LlamaConfig& config) : m_config(config) {
         G.d_wdown = Tensor({f, d});
     }
 
-    build_rope_tables();
+    build_rope_tables(m_config.seq_len);
+    m_tok_buf = Tensor({1});
     rebuild_optimizer_state();
 }
 
-void LlamaModel::build_rope_tables() {
+void LlamaModel::build_rope_tables(int len) {
+    if (len <= 0) {
+        throw std::invalid_argument("build_rope_tables: len must be positive");
+    }
     const int half = m_config.d_head() / 2;
-    const int64_t n = static_cast<int64_t>(m_config.seq_len) * half;
+    const int64_t n = static_cast<int64_t>(len) * half;
     std::vector<float> cos_t(static_cast<std::size_t>(n));
     std::vector<float> sin_t(static_cast<std::size_t>(n));
-    for (int t = 0; t < m_config.seq_len; ++t) {
+    for (int t = 0; t < len; ++t) {
         for (int j = 0; j < half; ++j) {
             const float inv_freq = 1.0f /
                                  std::pow(m_config.rope_base,
@@ -152,10 +248,17 @@ void LlamaModel::build_rope_tables() {
             sin_t[static_cast<std::size_t>(t) * half + j] = std::sin(angle);
         }
     }
-    m_cos = Tensor({m_config.seq_len, half});
-    m_sin = Tensor({m_config.seq_len, half});
+    m_cos = Tensor({len, half});
+    m_sin = Tensor({len, half});
     m_cos.copyFromHost(cos_t.data());
     m_sin.copyFromHost(sin_t.data());
+    m_rope_len = len;
+}
+
+void LlamaModel::ensure_rope_tables(int max_len) {
+    if (max_len > m_rope_len) {
+        build_rope_tables(max_len);
+    }
 }
 
 void LlamaModel::rebuild_optimizer_state() {
@@ -248,6 +351,12 @@ float LlamaModel::forward(const float* tokens, const float* targets, int batch,
     for (int l = 0; l < m_config.n_layers; ++l) {
         const LlamaLayer& L = m_layers[l];
 
+        // Cache this block's input: act.x is a running residual stream that is
+        // overwritten by later layers, and the backward needs each layer's own.
+        act.x_in.push_back(Tensor({batch, T, d}));
+        CUDA_CHECK(cudaMemcpy(act.x_in.back().data(), act.x.data(), sizeof(float) * n_elem,
+                              cudaMemcpyDeviceToDevice));
+
         // pre-attention RMSNorm
         act.h1.push_back(Tensor({N, d}));
         rmsnorm_forward(act.x.data(), L.gamma1.data(), act.h1.back().data(), N, d, eps);
@@ -265,6 +374,10 @@ float LlamaModel::forward(const float* tokens, const float* targets, int batch,
         act.k_h.push_back(Tensor({batch, h, T, dh}));
         head_split(act.q.back().data(), act.q_h.back().data(), batch, T, h, dh);
         head_split(act.k.back().data(), act.k_h.back().data(), batch, T, h, dh);
+        // V must be split too: the attention GEMMs index (batch, heads, T, d_head)
+        // planes, while the projection output is (batch, T, heads, d_head).
+        act.v_h.push_back(Tensor({batch, h, T, dh}));
+        head_split(act.v.back().data(), act.v_h.back().data(), batch, T, h, dh);
         rope_forward(act.q_h.back().data(), act.k_h.back().data(), m_cos.data(), m_sin.data(),
                      batch, h, T, dh);
 
@@ -283,8 +396,8 @@ float LlamaModel::forward(const float* tokens, const float* targets, int batch,
         causal_softmax_forward(scores.data(), act.probs.back().data(), batch * h * T, T);
 
         act.attn.push_back(Tensor({batch, h, T, dh}));
-        batched_gemm(act.probs.back().data(), act.v.back().data(), act.attn.back().data(), batch * h,
-                     T, dh, T, s_p, s_q, s_q, false, false);
+        batched_gemm(act.probs.back().data(), act.v_h.back().data(), act.attn.back().data(),
+                     batch * h, T, dh, T, s_p, s_q, s_q, false, false);
         CUDA_CHECK_LAST_ERROR();
 
         act.attn_bt.push_back(Tensor({N, d}));
@@ -364,12 +477,9 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
     // the backward needs the labels to subtract the one-hot target
     softmax_cross_entropy_backward(act.ce_probs.data(), m_targets.data(), d_logits.data(), N,
                                    m_config.vocab_size);
-    {
-        // apply the mean-loss scale to the CE gradient
-        scale_kernel<<<blocks_for(d_logits.numElements()), 256>>>(d_logits.data(),
-                                                                 d_logits.numElements(), scale);
-        CUDA_CHECK_LAST_ERROR();
-    }
+    // NOTE: softmax_cross_entropy_backward already folds in 1/batch, so the
+    // mean-loss scale is applied here. Do not scale d_logits again.
+    (void)scale;
 
     Tensor d_final_h({static_cast<int64_t>(N), d});
     gemm(d_logits.data(), m_wte.data(), d_final_h.data(), N, d, m_config.vocab_size, false, false);
@@ -387,9 +497,12 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
     CUDA_CHECK_LAST_ERROR();
 
     // ---- final RMSNorm backward ----
+    // rmsnorm_backward recomputes rstd from its x argument, so x must be the
+    // PRE-norm input: after forward() act.x holds the final residual stream,
+    // which is exactly what fed the final RMSNorm (act.final_h is post-norm).
     Tensor d_x({static_cast<int64_t>(N), d});
     Tensor d_gamma_final_local({d});
-    rmsnorm_backward(act.final_h.data(), m_gamma_final.data(), d_final_h.data(),
+    rmsnorm_backward(act.x.data(), m_gamma_final.data(), d_final_h.data(),
                      d_gamma_final_local.data(), N, d, eps);
     CUDA_CHECK_LAST_ERROR();
     add_inplace(m_d_gamma_final.data(), d_gamma_final_local.data(), d);
@@ -429,9 +542,15 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
                         d_up.data(), static_cast<int64_t>(N) * f);
         CUDA_CHECK_LAST_ERROR();
 
-        // gate = h2 @ wgate ; up = h2 @ wup
+        // gate = h2 @ wgate ; up = h2 @ wup. Both branches feed h2, so d_h2 is
+        // the sum of the two contributions.
         Tensor d_h2({static_cast<int64_t>(N), d});
         gemm(d_gate.data(), L.wgate.data(), d_h2.data(), N, d, f, false, true);
+        CUDA_CHECK_LAST_ERROR();
+        Tensor d_up_tmp({static_cast<int64_t>(N), d});
+        gemm(d_up.data(), L.wup.data(), d_up_tmp.data(), N, d, f, false, true);
+        CUDA_CHECK_LAST_ERROR();
+        add_inplace(d_h2.data(), d_up_tmp.data(), static_cast<int>(d_h2.numElements()));
         CUDA_CHECK_LAST_ERROR();
         Tensor d_wgate({static_cast<int64_t>(d), f}), d_wup({static_cast<int64_t>(d), f});
         gemm(act.h2[i].data(), d_gate.data(), d_wgate.data(), d, f, N, true, false);
@@ -442,9 +561,10 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
         CUDA_CHECK_LAST_ERROR();
 
         // h2 = rmsnorm(x2, gamma2). rmsnorm_backward overwrites d_h2 in place
-        // with the gradient w.r.t. h2's input, i.e. w.r.t. x2.
+        // with the gradient w.r.t. h2's input, i.e. w.r.t. x2. Its x argument
+        // must be the PRE-norm input act.x2[i], not the post-norm act.h2[i].
         Tensor d_gamma2({d});
-        rmsnorm_backward(act.h2[i].data(), L.gamma2.data(), d_h2.data(), d_gamma2.data(), N, d,
+        rmsnorm_backward(act.x2[i].data(), L.gamma2.data(), d_h2.data(), d_gamma2.data(), N, d,
                          eps);
         CUDA_CHECK_LAST_ERROR();
         // d_x2 receives contributions from both the FFN and the attention residual
@@ -476,8 +596,8 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
         const long long s_q = static_cast<long long>(T) * dh;
         const long long s_p = static_cast<long long>(T) * T;
         Tensor d_probs({static_cast<int64_t>(batch) * h * T, T});
-        batched_gemm(d_attn.data(), act.v[i].data(), d_probs.data(), batch * h, T, T, dh, s_q, s_q,
-                     s_p, false, true);
+        batched_gemm(d_attn.data(), act.v_h[i].data(), d_probs.data(), batch * h, T, T, dh, s_q,
+                     s_q, s_p, false, true);
         CUDA_CHECK_LAST_ERROR();
         Tensor d_v_h({batch, h, T, dh});
         batched_gemm(act.probs[i].data(), d_attn.data(), d_v_h.data(), batch * h, T, dh, T, s_p,
@@ -488,10 +608,11 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
         causal_softmax_backward(act.probs[i].data(), d_probs.data(), d_scores.data(), batch * h * T,
                                 T);
         CUDA_CHECK_LAST_ERROR();
-        // undo the 1/sqrt(dh) that was folded into the scores
+        // Undo the 1/sqrt(dh) folded into the forward scores: scores = z * s
+        // with s = 1/sqrt(dh), so dL/dz = dL/d_scores * s. Multiply by s, not
+        // 1/s (the old Transformer::backward does the same).
         scale_kernel<<<blocks_for(d_scores.numElements()), 256>>>(
-            d_scores.data(), d_scores.numElements(),
-            std::sqrt(static_cast<float>(dh)));
+            d_scores.data(), d_scores.numElements(), 1.0f / std::sqrt(static_cast<float>(dh)));
         CUDA_CHECK_LAST_ERROR();
 
         Tensor d_q_h({batch, h, T, dh}), d_k_h({batch, h, T, dh});
@@ -531,14 +652,18 @@ void LlamaModel::backward(const LlamaActivations& act, float scale) {
 
         // h1 = rmsnorm(x, gamma1); rmsnorm_backward writes d_x in place over d_h1
         Tensor d_gamma1({d});
-        rmsnorm_backward(act.x.data(), L.gamma1.data(), d_h1.data(), d_gamma1.data(), N, d, eps);
+        rmsnorm_backward(act.x_in[i].data(), L.gamma1.data(), d_h1.data(), d_gamma1.data(), N, d,
+                         eps);
         CUDA_CHECK_LAST_ERROR();
         add_inplace(G.d_gamma1.data(), d_gamma1.data(), d);
         CUDA_CHECK_LAST_ERROR();
 
-        // d_x is now the gradient w.r.t. this block's input, which is the next
-        // block's output.
-        d_x = std::move(d_h1);
+        // d_x is the gradient w.r.t. this block's input. x2 = x + attn_proj, so
+        // the residual passes d_x2 straight through in addition to the attention
+        // path computed above.
+        add_inplace(d_x2.data(), d_h1.data(), static_cast<int>(d_x2.numElements()));
+        CUDA_CHECK_LAST_ERROR();
+        d_x = std::move(d_x2);
     }
 
     // ---- embedding backward ----
@@ -567,8 +692,12 @@ float LlamaModel::adamw_step_all(float lr_peak, int warmup_steps, int total_step
 
     for (std::size_t i = 0; i < m_param_list.size(); ++i) {
         Tensor& p = *m_param_list[i];
+        // `step` is 0-based for the LR schedule, but AdamW's bias correction
+        // counts updates from 1 (torch convention): bc = 1 - beta^t with
+        // t = step + 1. Passing 0 would divide by bc1 = 0 and produce NaN.
         adamw_step(p.data(), m_grad_list[i]->data(), m_m_moments[i].data(), m_v_moments[i].data(),
-                   static_cast<int>(p.numElements()), lr, 0.9f, 0.95f, 1e-8f, weight_decay, step);
+                   static_cast<int>(p.numElements()), lr, 0.9f, 0.95f, 1e-8f, weight_decay,
+                   step + 1);
     }
     CUDA_CHECK_LAST_ERROR();
     return lr;
@@ -600,4 +729,163 @@ float LlamaModel::clip_grad_norm(float max_norm) {
     float norm = 0.0f;
     CUDA_CHECK(cudaMemcpy(&norm, out_norm.data(), sizeof(float), cudaMemcpyDeviceToHost));
     return norm;
+}
+
+// ------------------------------------------------------- KV-cache inference --
+//
+// decode_step() replays the forward stack for a single token at batch size 1.
+// No activations are stored: each layer reads the K/V of all previous
+// positions from the cache, so a generated token costs one pass through the
+// weights instead of a full re-prefill of the prompt.
+
+void LlamaModel::init_kv_cache(KVCache& cache, int max_len) {
+    if (max_len <= 0) {
+        throw std::invalid_argument("init_kv_cache: max_len must be positive");
+    }
+    cache.max_len = max_len;
+    cache.pos = 0;
+    cache.k.resize(static_cast<std::size_t>(m_config.n_layers));
+    cache.v.resize(static_cast<std::size_t>(m_config.n_layers));
+    for (int l = 0; l < m_config.n_layers; ++l) {
+        cache.k[static_cast<std::size_t>(l)] = Tensor({1, m_config.n_heads, max_len, m_config.d_head()});
+        cache.v[static_cast<std::size_t>(l)] = Tensor({1, m_config.n_heads, max_len, m_config.d_head()});
+    }
+}
+
+void LlamaModel::reset_kv_cache(KVCache& cache) {
+    cache.pos = 0;
+}
+
+void LlamaModel::decode_step(int token, KVCache& cache, float* logits_out) {
+    const int d = m_config.d_model, f = m_config.d_ff, h = m_config.n_heads;
+    const int dh = m_config.d_head();
+    const int half = dh / 2;
+    const float eps = m_config.rms_eps;
+    const int pos = cache.pos;
+    if (pos >= cache.max_len) {
+        throw std::out_of_range("decode_step: KV cache is full");
+    }
+    if (pos >= m_rope_len) {
+        throw std::out_of_range("decode_step: RoPE tables do not cover this position");
+    }
+
+    // token ID -> device scratch (embed_gather reads IDs from device memory)
+    const float tok_f = static_cast<float>(token);
+    CUDA_CHECK(cudaMemcpy(m_tok_buf.data(), &tok_f, sizeof(float), cudaMemcpyHostToDevice));
+
+    Tensor x({1, d});
+    embed_gather_kernel<<<blocks_for(d), 256>>>(m_wte.data(), m_tok_buf.data(), x.data(), 1, d);
+    CUDA_CHECK_LAST_ERROR();
+
+    for (int l = 0; l < m_config.n_layers; ++l) {
+        const LlamaLayer& L = m_layers[l];
+
+        Tensor h1({1, d});
+        rmsnorm_forward(x.data(), L.gamma1.data(), h1.data(), 1, d, eps);
+
+        Tensor q({1, d}), k({1, d}), v({1, d});
+        gemm(h1.data(), L.wq.data(), q.data(), 1, d, d, false, false);
+        gemm(h1.data(), L.wk.data(), k.data(), 1, d, d, false, false);
+        gemm(h1.data(), L.wv.data(), v.data(), 1, d, d, false, false);
+
+        Tensor q_h({1, h, 1, dh}), k_h({1, h, 1, dh}), v_h({1, h, 1, dh});
+        head_split(q.data(), q_h.data(), 1, 1, h, dh);
+        head_split(k.data(), k_h.data(), 1, 1, h, dh);
+        head_split(v.data(), v_h.data(), 1, 1, h, dh);
+        // Rotate at the absolute position: the tables are offset by pos rows.
+        rope_forward(q_h.data(), k_h.data(), m_cos.data() + static_cast<int64_t>(pos) * half,
+                     m_sin.data() + static_cast<int64_t>(pos) * half, 1, h, 1, dh);
+
+        kv_append_kernel<<<blocks_for(h * dh), 256>>>(k_h.data(), v_h.data(), cache.k[l].data(),
+                                                      cache.v[l].data(), h, dh, pos, cache.max_len);
+        CUDA_CHECK_LAST_ERROR();
+
+        // scores = q @ K_cache[0..pos]^T / sqrt(dh), one row per head
+        const int kv_len = pos + 1;
+        Tensor scores({1, h, 1, kv_len});
+        batched_gemm(q_h.data(), cache.k[l].data(), scores.data(), h, 1, kv_len, dh, dh,
+                     static_cast<long long>(cache.max_len) * dh, kv_len, false, true);
+        CUDA_CHECK_LAST_ERROR();
+        scale_kernel<<<blocks_for(scores.numElements()), 256>>>(
+            scores.data(), scores.numElements(), 1.0f / std::sqrt(static_cast<float>(dh)));
+        CUDA_CHECK_LAST_ERROR();
+        // Every cached position is visible (they are all in the past), so a
+        // plain softmax replaces the causal one used by forward().
+        Tensor probs({1, h, 1, kv_len});
+        softmax_forward(scores.data(), probs.data(), h, kv_len);
+        Tensor attn({1, h, 1, dh});
+        batched_gemm(probs.data(), cache.v[l].data(), attn.data(), h, 1, dh, kv_len, kv_len,
+                     static_cast<long long>(cache.max_len) * dh, dh, false, false);
+        CUDA_CHECK_LAST_ERROR();
+
+        Tensor attn_bt({1, d});
+        head_merge(attn.data(), attn_bt.data(), 1, 1, h, dh);
+        Tensor attn_proj({1, d});
+        gemm(attn_bt.data(), L.wo.data(), attn_proj.data(), 1, d, d, false, false);
+        Tensor x2({1, d});
+        add_kernel<<<blocks_for(d), 256>>>(x2.data(), x.data(), attn_proj.data(), d);
+        CUDA_CHECK_LAST_ERROR();
+
+        Tensor h2({1, d});
+        rmsnorm_forward(x2.data(), L.gamma2.data(), h2.data(), 1, d, eps);
+        Tensor gate({1, f}), up({1, f});
+        gemm(h2.data(), L.wgate.data(), gate.data(), 1, f, d, false, false);
+        gemm(h2.data(), L.wup.data(), up.data(), 1, f, d, false, false);
+        Tensor act({1, f});
+        swiglu_forward(gate.data(), up.data(), act.data(), f);
+        Tensor ffn({1, d});
+        gemm(act.data(), L.wdown.data(), ffn.data(), 1, d, f, false, false);
+        add_kernel<<<blocks_for(d), 256>>>(x.data(), x2.data(), ffn.data(), d);
+        CUDA_CHECK_LAST_ERROR();
+    }
+
+    Tensor final_h({1, d});
+    rmsnorm_forward(x.data(), m_gamma_final.data(), final_h.data(), 1, d, eps);
+    gemm(final_h.data(), m_wte.data(), logits_out, 1, m_config.vocab_size, d, false, true);
+    CUDA_CHECK_LAST_ERROR();
+
+    cache.pos = pos + 1;
+}
+
+std::vector<int> LlamaModel::generate_with_kv_cache(const std::vector<int>& prompt,
+                                                    int max_new_tokens,
+                                                    const SamplingConfig& cfg,
+                                                    std::mt19937& rng) {
+    if (prompt.empty()) {
+        throw std::invalid_argument("generate_with_kv_cache: prompt must not be empty");
+    }
+    if (max_new_tokens <= 0) {
+        throw std::invalid_argument("generate_with_kv_cache: max_new_tokens must be positive");
+    }
+    const int n_prompt = static_cast<int>(prompt.size());
+    const int total = n_prompt + max_new_tokens;
+    ensure_rope_tables(total);
+
+    KVCache cache;
+    init_kv_cache(cache, total);
+
+    Tensor logits({static_cast<int64_t>(m_config.vocab_size)});
+    std::vector<float> logits_host(static_cast<std::size_t>(m_config.vocab_size));
+    std::vector<int> out;
+    out.reserve(static_cast<std::size_t>(max_new_tokens));
+
+    for (int i = 0; i < total; ++i) {
+        const int token = (i < n_prompt) ? prompt[static_cast<std::size_t>(i)] : out.back();
+        decode_step(token, cache, logits.data());
+        // Sample only once the whole prompt has been consumed; the logits of
+        // the last prompt token predict the first generated token.
+        if (i < n_prompt - 1) {
+            continue;
+        }
+        logits_host = logits.copyToHost();
+        const int next = sample_from_logits(logits_host.data(), m_config.vocab_size, cfg, rng);
+        if (cfg.stop_token >= 0 && next == cfg.stop_token) {
+            break;
+        }
+        out.push_back(next);
+        if (static_cast<int>(out.size()) >= max_new_tokens) {
+            break;
+        }
+    }
+    return out;
 }

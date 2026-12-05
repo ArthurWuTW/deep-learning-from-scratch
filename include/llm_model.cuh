@@ -1,5 +1,6 @@
 #pragma once
 
+#include <random>
 #include <vector>
 
 #include "tensor.cuh"
@@ -54,10 +55,12 @@ struct LlamaActivations {
     int batch = 0;
     int seq_len = 0;
 
-    Tensor x;              // (batch, seq_len, d_model) block input
+    Tensor x;              // (batch, seq_len, d_model) running residual stream
+    std::vector<Tensor> x_in;  // per-layer copy of the block input x
     std::vector<Tensor> h1;// (N, d_model)      post RMSNorm1
     std::vector<Tensor> q, k, v;   // (N, d_model) projections
     std::vector<Tensor> q_h, k_h;  // (batch, heads, seq_len, d_head) after RoPE
+    std::vector<Tensor> v_h;       // (batch, heads, seq_len, d_head)
     std::vector<Tensor> probs;     // (batch*heads*seq_len, seq_len) causal softmax
     std::vector<Tensor> attn;      // (batch, heads, seq_len, d_head)
     std::vector<Tensor> attn_bt;   // (N, d_model) merged
@@ -68,6 +71,24 @@ struct LlamaActivations {
     Tensor final_h;         // (N, d_model) after the final RMSNorm
     Tensor logits;          // (N, vocab_size)
     Tensor ce_probs;        // (N, vocab_size) softmax from the cross-entropy op
+};
+
+// Per-layer K/V cache for batch-1 autoregressive decoding. k[l] and v[l] hold
+// the rotated keys / values of the first `pos` tokens, laid out
+// (1, n_heads, max_len, d_head); decode_step writes token `pos` and advances.
+struct KVCache {
+    int max_len = 0;  // token capacity
+    int pos = 0;      // tokens currently cached
+    std::vector<Tensor> k;
+    std::vector<Tensor> v;
+};
+
+// Sampling knobs for generate_with_kv_cache.
+struct SamplingConfig {
+    float temperature = 0.8f;  // <= 0 selects greedy (argmax)
+    int top_k = 40;            // keep the k highest-probability tokens; 0 disables
+    float top_p = 0.95f;       // nucleus probability mass; >= 1.0 disables
+    int stop_token = 50256;    // <|endoftext|> halts generation; < 0 disables
 };
 
 class LlamaModel {
@@ -111,6 +132,24 @@ public:
     // Returns the pre-clip global L2 norm.
     float clip_grad_norm(float max_norm);
 
+    // ---- KV-cache inference (batch 1) ----
+    // Allocate a cache holding up to max_len tokens per layer.
+    void init_kv_cache(KVCache& cache, int max_len);
+    // Rewind a cache to empty (buffers are kept).
+    void reset_kv_cache(KVCache& cache);
+    // Make sure the RoPE tables cover at least max_len positions. Training
+    // only needs seq_len; generation beyond the trained window extrapolates.
+    void ensure_rope_tables(int max_len);
+    // One decode step: embed `token` (a host token ID), run it through the
+    // stack at cache position `pos`, append its K/V to the cache and write
+    // the next-token logits (vocab_size floats, device memory) to logits_out.
+    void decode_step(int token, KVCache& cache, float* logits_out);
+    // Autoregressive generation. Feeds `prompt` (host token IDs) through the
+    // cache, then samples up to max_new_tokens tokens with temperature /
+    // top-k / top-p. Returns the generated IDs (prompt excluded).
+    std::vector<int> generate_with_kv_cache(const std::vector<int>& prompt, int max_new_tokens,
+                                            const SamplingConfig& cfg, std::mt19937& rng);
+
     // Number of scalar parameters.
     long long num_parameters() const;
 
@@ -129,10 +168,12 @@ private:
     std::vector<Tensor*> m_param_list;
     std::vector<Tensor*> m_grad_list;
 
-    Tensor m_cos, m_sin;   // (seq_len, d_head/2) RoPE tables
+    Tensor m_cos, m_sin;   // (m_rope_len, d_head/2) RoPE tables
+    int m_rope_len = 0;    // positions the tables currently cover
     Tensor m_tokens;       // (batch*seq,) token IDs from the last forward()
     Tensor m_targets;      // (batch*seq,) next-token IDs from the last forward()
+    Tensor m_tok_buf;      // (1,) scratch token ID for decode_step()
 
-    void build_rope_tables();
+    void build_rope_tables(int len);
     void rebuild_optimizer_state();
 };

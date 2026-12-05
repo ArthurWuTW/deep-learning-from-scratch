@@ -23,3 +23,7 @@ data/
 
 # Trained model weights (regenerate by running train_mnist)
 models/
+
+# Training-run artifacts (regenerate by running train_tinystories)
+checkpoints/
+*.log
