@@ -87,6 +87,18 @@ target_compile_definitions(train_tinystories PRIVATE
     DATA_DIR="${CMAKE_SOURCE_DIR}/data"
     CHECKPOINT_DIR="${CMAKE_SOURCE_DIR}/checkpoints")
 
+# v2 Phase 3: runtime inference — load a trained checkpoint and generate
+# stories with the KV cache (no training).
+add_executable(run_tinystories src/run_tinystories.cu
+    src/llm_model.cu src/llm_kernels.cu src/gemm.cu src/tensor.cu
+    src/embedding.cu src/head_split.cu src/causal_softmax.cu
+    src/softmax_cross_entropy.cu src/adamw.cu src/elementwise.cu
+    src/bpe_data_loader.cu)
+target_include_directories(run_tinystories PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(run_tinystories PRIVATE
+    DATA_DIR="${CMAKE_SOURCE_DIR}/data"
+    CHECKPOINT_DIR="${CMAKE_SOURCE_DIR}/checkpoints")
+
 # MNIST end-to-end training pipeline (Linear -> ReLU -> Linear ->
 # SoftmaxCrossEntropy, trained with SGD).
 add_executable(train_mnist src/train_mnist.cpp src/mnist.cpp

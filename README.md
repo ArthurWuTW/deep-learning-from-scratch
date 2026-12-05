@@ -42,6 +42,7 @@ the full forward pass exactly.
 ├── scripts/
 │   ├── prepare_data.py                    # download + tokenize TinyShakespeare (v1)
 │   ├── prepare_tinystories.py             # download + BPE-encode TinyStories (v2)
+│   ├── run_tinystories.py                 # run the trained TinyStories model (v2)
 │   ├── generate_gemm_reference.py         # GEMM goldens
 │   ├── generate_transformer_ops_reference.py  # transformer-ops goldens
 │   ├── generate_transformer_reference.py  # full-transformer goldens (v1)
@@ -400,6 +401,26 @@ drops below `2.2` (or after `max_steps`, default 60000), saves `.bin` checkpoint
 `checkpoints/` along the way (`best.bin` when the target is reached), then generates
 three stories with the KV cache (`temperature=0.8`, `top_k=40`, `top_p=0.95`) and
 prints them decoded. Exits 0 when the target was reached.
+
+v2 — run a trained model (inference only, no training):
+
+```bash
+# random in-distribution prompt from data/train.bin, default checkpoint
+./build/run_tinystories [--max-tokens 300] [--temperature 0.8] [--top-k 40] [--top-p 0.95]
+                        [--samples 1] [--seed S] [--ckpt checkpoints/best.bin]
+
+# your own text prompt (encodes it with gpt2 BPE via tiktoken)
+python3 scripts/run_tinystories.py "Once upon a time" [--temperature 1.0] [--max-tokens 500]
+```
+
+`run_tinystories` loads a raw `.bin` checkpoint written by `train_tinystories`
+(magic `TCKP`: config header + row-major FP32 weights), rebuilds the model from
+the stored config, and generates with the same KV-cache sampling path used at
+the end of training. `--temperature <= 0` selects greedy decoding. Without
+`--tokens`, the prompt is a random 24-token window of `data/train.bin`; the
+Python wrapper exists only to turn text into token IDs (the C++ engine never
+needs a BPE encoder for decoding). Any checkpoint works, e.g.
+`--ckpt checkpoints/step_12000.bin`.
 
 ## Legacy: MNIST pipeline
 
